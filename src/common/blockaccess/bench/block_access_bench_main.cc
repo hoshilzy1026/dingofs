@@ -42,7 +42,7 @@ Command:
   range           Run RANGE benchmark
 
 Options:
-  --access_type        Access type: file, s3, rados (default: file)
+  --access_type        Access type: file, s3, rados, daos (default: file)
   --data_path          Local file path (default: /tmp/block_bench)
   --s3_bucket          S3 bucket name
   --s3_endpoint        S3 endpoint
@@ -56,6 +56,15 @@ Options:
   --rados_cluster_name Rados cluster name (default: ceph)
   --rados_user_name    Rados user name
   --rados_key          Rados key
+
+  --daos_pool          DAOS pool label or UUID
+  --daos_cont          DAOS container label or UUID
+  --daos_sys           DAOS system name (default: library default)
+  --daos_oclass        Object class, e.g. SX (default: container property)
+  --daos_event_queues  DAOS event queues / poller threads (default: 4)
+  --daos_array_chunk_size
+                       Array chunk size in bytes (default: 1048576)
+  --daos_put_truncate  set_size after put so a shorter write truncates (default: true)
 
   --threads            Number of threads (default: 1)
   --num_ops            Number of operations per thread (default: 10000)
@@ -91,10 +100,14 @@ Other Examples:
   # S3 async benchmark with thread pool
   )" << prog
       << R"( async_put --access_type=s3 --s3_bucket=test --s3_endpoint=http://localhost:9000 --s3_use_thread_pool --s3_async_thread_num=32
+
+  # DAOS async put. Requires a build with -DWITH_LIBDAOS=ON.
+  )" << prog
+      << R"( async_put --access_type=daos --daos_pool=pool1 --daos_cont=cont1 --daos_oclass=SX --threads=32 --num_ops=1000
 )";
 }
 
-DEFINE_string(access_type, "file", "Access type: file, s3, rados, fake");
+DEFINE_string(access_type, "file", "Access type: file, s3, rados, daos, fake");
 DEFINE_string(data_path, "/tmp/block_bench", "Local file path or rados pool");
 DEFINE_string(s3_bucket, "", "S3 bucket name");
 DEFINE_string(s3_endpoint, "", "S3 endpoint");
@@ -107,7 +120,16 @@ DEFINE_string(rados_cluster_name, "ceph", "Rados cluster name");
 DEFINE_string(rados_user_name, "", "Rados user name");
 DEFINE_string(rados_key, "", "Rados key");
 
+DEFINE_string(daos_pool, "", "DAOS pool label or UUID");
+DEFINE_string(daos_cont, "", "DAOS container label or UUID");
+DEFINE_string(daos_sys, "", "DAOS system name, empty uses the library default");
+DEFINE_string(daos_oclass, "",
+              "DAOS object class name (SX, RP_3GX, ...). Empty uses the "
+              "container property");
+
 DEFINE_uint32(threads, 1, "Number of threads");
+DEFINE_uint32(iodepth, 1, "Max in-flight async ops per thread (async_put/async_get)");
+DEFINE_bool(verify, false, "Verify read data matches written pattern");
 DEFINE_uint32(num_ops, 10000, "Number of operations per thread");
 DEFINE_uint32(block_size, 4194304, "Block size in bytes (default: 4MB)");
 DEFINE_validator(block_size, [](const char* /*name*/, uint32_t value) {
@@ -188,6 +210,16 @@ class BlockAccessBenchTool {
       opts.rados_cluster_name = FLAGS_rados_cluster_name;
       opts.rados_user_name = FLAGS_rados_user_name;
       opts.rados_key = FLAGS_rados_key;
+    } else if (FLAGS_access_type == "daos") {
+      if (FLAGS_daos_pool.empty() || FLAGS_daos_cont.empty()) {
+        std::cerr << "daos requires --daos_pool and --daos_cont" << '\n';
+        return -1;
+      }
+      opts.accesser_type = AccesserType::kDaos;
+      opts.daos_pool = FLAGS_daos_pool;
+      opts.daos_container = FLAGS_daos_cont;
+      opts.daos_sys = FLAGS_daos_sys;
+      opts.daos_oclass = FLAGS_daos_oclass;
     } else if (FLAGS_access_type == "fake") {
       opts.accesser_type = AccesserType::kLocalFile;
     } else {
@@ -198,7 +230,9 @@ class BlockAccessBenchTool {
     opts.num_ops = FLAGS_num_ops * FLAGS_threads;
     opts.num_ops_per_thread = FLAGS_num_ops;
     opts.threads = FLAGS_threads;
+    opts.iodepth = FLAGS_iodepth;
     opts.block_size = FLAGS_block_size;
+    opts.verify = FLAGS_verify;
 
     // Performance options
     opts.bind_to_cpu = FLAGS_bind_to_cpu;
@@ -215,6 +249,7 @@ class BlockAccessBenchTool {
     std::cout << "  command: " << command << '\n';
     std::cout << "  access_type: " << FLAGS_access_type << '\n';
     std::cout << "  threads: " << FLAGS_threads << '\n';
+    std::cout << "  iodepth: " << FLAGS_iodepth << '\n';
     std::cout << "  num_ops_per_thread: " << FLAGS_num_ops << '\n';
     std::cout << "  total_ops: " << opts.num_ops << '\n';
     std::cout << "  block_size: " << opts.block_size << '\n';

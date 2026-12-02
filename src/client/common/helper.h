@@ -69,6 +69,12 @@ static std::vector<std::pair<std::string, std::string>> GenConfigs(
         fmt::format("[rados://{}/{}]", options.rados_options.mon_host,
                     options.rados_options.pool_name));
 
+  } else if (options.type == AccesserType::kDaos) {
+    configs.emplace_back(
+        "storage",
+        fmt::format("[daos://{}/{}]", options.daos_options.pool,
+                    options.daos_options.container));
+
   } else if (options.type == AccesserType::kLocalFile) {
     configs.emplace_back(
         "storage", fmt::format("[local://{}]", options.file_options.path));

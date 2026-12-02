@@ -139,6 +139,9 @@ class BlockAccesserImpl : public BlockAccesser {
         : max_inflight_bytes_(max_inflight_bytes) {}
 
     void OnStart(uint64_t len) {
+      if (max_inflight_bytes_ == UINT64_MAX) {
+        return;
+      }
       std::unique_lock<std::mutex> lock(mtx_);
       while (inflight_bytes_ + len > max_inflight_bytes_) {
         cond_.wait(lock);
@@ -148,6 +151,9 @@ class BlockAccesserImpl : public BlockAccesser {
     }
 
     void OnComplete(uint64_t len) {
+      if (max_inflight_bytes_ == UINT64_MAX) {
+        return;
+      }
       std::unique_lock<std::mutex> lock(mtx_);
       inflight_bytes_ -= len;
       CHECK(inflight_bytes_ >= 0)

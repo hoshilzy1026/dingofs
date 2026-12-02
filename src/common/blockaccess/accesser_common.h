@@ -25,6 +25,7 @@
 
 #include "common/blockaccess/files/file_common.h"
 #include "common/blockaccess/put_payload.h"
+#include "common/blockaccess/daos/daos_common.h"
 #include "common/blockaccess/rados/rados_common.h"
 #include "common/blockaccess/s3/s3_common.h"
 #include "common/options/blockaccess.h"
@@ -60,6 +61,7 @@ enum AccesserType : uint8_t {
   kS3 = 0,
   kRados = 1,
   kLocalFile = 2,
+  kDaos = 3,
 };
 
 inline std::string AccesserType2Str(const AccesserType& type) {
@@ -68,6 +70,8 @@ inline std::string AccesserType2Str(const AccesserType& type) {
       return "S3";
     case kRados:
       return "Rados";
+    case kDaos:
+      return "Daos";
     case kLocalFile:
       return "LocalFile";
     default:
@@ -80,6 +84,7 @@ struct BlockAccessOptions {
   S3Options s3_options;
   RadosOptions rados_options;
   LocalFileOptions file_options;
+  DaosOptions daos_options;
   BlockAccesserThrottleOptions throttle_options;
 };
 

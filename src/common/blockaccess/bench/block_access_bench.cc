@@ -36,9 +36,23 @@
 // Helper function to set CPU affinity for a thread
 static void SetThreadAffinity(uint32_t thread_id) {
 #ifdef __linux__
+  static const std::vector<int> allowed_cpus = []() {
+    std::vector<int> cpus;
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+      for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, &mask)) {
+          cpus.push_back(i);
+        }
+      }
+    }
+    return cpus;
+  }();
+  if (allowed_cpus.empty()) return;
   cpu_set_t cpuset;
   CPU_ZERO(&cpuset);
-  CPU_SET(thread_id % std::thread::hardware_concurrency(), &cpuset);
+  CPU_SET(allowed_cpus[thread_id % allowed_cpus.size()], &cpuset);
   pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
 #endif
 }
@@ -87,7 +101,7 @@ class FastSemaphore {
  private:
   void slowAcquire() {
     // Spin briefly before blocking (reduces context switch overhead)
-    for (int spin = 0; spin < 1000; ++spin) {
+    for (int spin = 0; spin < 64; ++spin) {
       if (count_.load(std::memory_order_relaxed) >= 0) {
         return;
       }
@@ -139,6 +153,7 @@ class ProgressTracker {
   }
 
   void Increment() { completed_.fetch_add(1, std::memory_order_relaxed); }
+  void Add(uint32_t n) { completed_.fetch_add(n, std::memory_order_relaxed); }
 
   void PrintProgress() {
     auto now = Timer::now();
@@ -193,6 +208,9 @@ class ProgressTracker {
 void BenchResult::Print() const {
   std::cout << "=== " << op_name << " ===" << '\n';
   std::cout << "  Total ops: " << total_ops << '\n';
+  if (error_ops > 0) {
+    std::cout << "  Failed ops: " << error_ops << '\n';
+  }
   std::cout << "  Total bytes: " << total_bytes << " ("
             << (total_bytes / 1024.0 / 1024.0) << " MB)" << '\n';
   std::cout << "  Total time: " << total_time_ms << " ms" << '\n';
@@ -231,6 +249,12 @@ Status BlockAccessBench::Init() {
       access_options.rados_options.cluster_name = options_.rados_cluster_name;
       access_options.rados_options.user_name = options_.rados_user_name;
       access_options.rados_options.key = options_.rados_key;
+      break;
+    case AccesserType::kDaos:
+      access_options.daos_options.pool = options_.daos_pool;
+      access_options.daos_options.container = options_.daos_container;
+      access_options.daos_options.sys = options_.daos_sys;
+      access_options.daos_options.oclass = options_.daos_oclass;
       break;
     case AccesserType::kLocalFile:
       access_options.file_options.path = options_.data_path;
@@ -362,48 +386,48 @@ void BlockAccessBench::RunPutBench() {
   uint32_t total_ops = options_.num_ops;
 
   std::vector<LatencyHistogram> thread_histograms(num_threads);
+  std::atomic<uint32_t> error_ops{0};
   ProgressTracker progress(total_ops, "PUT", options_.block_size);
 
   auto start = Timer::now();
 
   threads.reserve(num_threads);
   for (uint32_t t = 0; t < num_threads; ++t) {
-    threads.emplace_back(
-        [this, t, num_ops_per_thread, &thread_histograms, &progress]() {
-          // Set CPU affinity if enabled
-          if (options_.bind_to_cpu) {
-            SetThreadAffinity(t);
-          }
-          auto& histogram = thread_histograms[t];
-          // Use thread-local buffer to avoid false sharing
-          const auto& thread_buffer = test_data_pool_[t];
-          auto payload =
-              PutPayload::Build({{thread_buffer.data(), options_.block_size}});
-          for (uint32_t i = 0; i < num_ops_per_thread; ++i) {
-            auto key = keys_[(t * num_ops_per_thread) + i];
-            auto op_start = Timer::now();
-            auto s = accesser_->Put(key, payload);
-            auto op_end = Timer::now();
-            double latency_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(op_end -
-                                                                      op_start)
-                    .count();
-            histogram.addLatency(static_cast<uint64_t>(latency_us));
-            progress.Increment();
-          }
-        });
+    threads.emplace_back([this, t, num_ops_per_thread, &thread_histograms,
+                          &error_ops, &progress]() {
+      if (options_.bind_to_cpu) {
+        SetThreadAffinity(t);
+      }
+      auto& histogram = thread_histograms[t];
+      const auto& thread_buffer = test_data_pool_[t];
+      auto payload =
+          PutPayload::Build({{thread_buffer.data(), options_.block_size}});
+      for (uint32_t i = 0; i < num_ops_per_thread; ++i) {
+        auto key = keys_[(t * num_ops_per_thread) + i];
+        auto op_start = Timer::now();
+        auto s = accesser_->Put(key, payload);
+        auto op_end = Timer::now();
+        IF_UNLIKELY(!s.ok()) {
+          error_ops.fetch_add(1, std::memory_order_relaxed);
+        }
+        double latency_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(op_end -
+                                                                  op_start)
+                .count();
+        histogram.addLatency(static_cast<uint64_t>(latency_us));
+        progress.Increment();
+      }
+    });
   }
 
   for (auto& t : threads) {
     t.join();
   }
 
-  progress.Finish();
-
   auto end = Timer::now();
+  progress.Finish();
   double total_time_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
-          .count();
+      std::chrono::duration<double, std::milli>(end - start).count();
 
   LatencyHistogram combined_histogram;
   for (auto& histo : thread_histograms) {
@@ -415,6 +439,7 @@ void BlockAccessBench::RunPutBench() {
   BenchResult result;
   result.op_name = "PUT";
   result.total_ops = total_ops;
+  result.error_ops = error_ops.load();
   result.total_bytes = static_cast<uint64_t>(total_ops) * options_.block_size;
   result.total_time_ms = total_time_ms;
   result.avg_latency_us = avg_latency;
@@ -430,61 +455,92 @@ void BlockAccessBench::RunPutBench() {
 
 void BlockAccessBench::RunAsyncPutBench() {
   uint32_t num_threads = options_.threads;
+  uint32_t num_ops_per_thread = options_.num_ops_per_thread;
   uint32_t total_ops = options_.num_ops;
-  std::vector<uint64_t> latencies(total_ops);
+  uint32_t iodepth = std::max<uint32_t>(1, options_.iodepth);
 
-  FastSemaphore semaphore(num_threads);
-  pending_ops_ = total_ops;
-
+  std::vector<std::vector<uint64_t>> thread_latencies(
+      num_threads, std::vector<uint64_t>(num_ops_per_thread, 0));
+  std::atomic<uint32_t> error_ops{0};
   ProgressTracker progress(total_ops, "ASYNC_PUT", options_.block_size);
 
   auto start = Timer::now();
 
-  for (uint32_t i = 0; i < total_ops; ++i) {
-    semaphore.acquire();
-
-    uint32_t thread_id = i % num_threads;
-    auto key = keys_[i];
-
-    // Use thread-local buffer to avoid false sharing
-    const auto& thread_buffer = test_data_pool_[thread_id];
-
-    auto context = std::make_shared<PutObjectAsyncContext>(
-        key, PutPayload::Build(
-                 {PayloadSegment{thread_buffer.data(), options_.block_size}}));
-    context->start_time = std::chrono::duration_cast<std::chrono::microseconds>(
-                              Timer::now().time_since_epoch())
-                              .count();
-
-    context->cb = [this, i, &latencies, &semaphore, &progress](
-                      const std::shared_ptr<PutObjectAsyncContext>& ctx) {
-      auto end = std::chrono::duration_cast<std::chrono::microseconds>(
-                     Timer::now().time_since_epoch())
-                     .count();
-      latencies[i] = static_cast<uint64_t>(end - ctx->start_time);
-      semaphore.release();
-      progress.Increment();
-      {
-        std::lock_guard<std::mutex> lock(mtx_);
-        pending_ops_--;
+  std::vector<std::thread> threads;
+  threads.reserve(num_threads);
+  for (uint32_t t = 0; t < num_threads; ++t) {
+    threads.emplace_back([this, t, num_ops_per_thread, iodepth,
+                          &thread_latencies, &error_ops, &progress]() {
+      if (options_.bind_to_cpu) {
+        SetThreadAffinity(t);
       }
-      cv_.notify_one();
-    };
+      auto& latencies = thread_latencies[t];
+      const auto& thread_buffer = test_data_pool_[t];
+      const PutPayload base_payload =
+          PutPayload::Build({PayloadSegment{thread_buffer.data(),
+                                            options_.block_size}});
 
-    accesser_->AsyncPut(key, context);
+      FastSemaphore sem(static_cast<int>(iodepth));
+      std::atomic<uint32_t> remaining{num_ops_per_thread};
+      std::mutex done_mu;
+      std::condition_variable done_cv;
+
+      for (uint32_t i = 0; i < num_ops_per_thread; ++i) {
+        sem.acquire();
+
+        const auto& key = keys_[(t * num_ops_per_thread) + i];
+        auto context = std::make_shared<PutObjectAsyncContext>(key, base_payload);
+        context->start_time =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                Timer::now().time_since_epoch())
+                .count();
+
+        context->cb = [i, &latencies, &sem, &remaining, &done_mu, &done_cv,
+                       &error_ops, &progress](
+                          const std::shared_ptr<PutObjectAsyncContext>& ctx) {
+          auto end = std::chrono::duration_cast<std::chrono::microseconds>(
+                         Timer::now().time_since_epoch())
+                         .count();
+          latencies[i] = static_cast<uint64_t>(end - ctx->start_time);
+          IF_UNLIKELY(!ctx->status.ok()) {
+            error_ops.fetch_add(1, std::memory_order_relaxed);
+          }
+          sem.release();
+          if ((i & 63) == 63) {
+            progress.Add(64);
+          }
+          if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard<std::mutex> lock(done_mu);
+            done_cv.notify_one();
+          }
+        };
+
+        accesser_->AsyncPut(key, context);
+      }
+
+      if (remaining.load(std::memory_order_acquire) > 0) {
+        std::unique_lock<std::mutex> lock(done_mu);
+        done_cv.wait(lock, [&]() {
+          return remaining.load(std::memory_order_acquire) == 0;
+        });
+      }
+    });
   }
 
-  WaitAsync();
-  progress.Finish();
+  for (auto& t : threads) {
+    t.join();
+  }
 
   auto end = Timer::now();
+  progress.Finish();
   double total_time_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
-          .count();
+      std::chrono::duration<double, std::milli>(end - start).count();
 
   LatencyHistogram combined_histogram;
-  for (uint64_t latency : latencies) {
-    combined_histogram.addLatency(latency);
+  for (const auto& lats : thread_latencies) {
+    for (uint64_t latency : lats) {
+      combined_histogram.addLatency(latency);
+    }
   }
 
   double avg_latency = combined_histogram.getAverageMicroSec() / 1000.0;
@@ -492,6 +548,7 @@ void BlockAccessBench::RunAsyncPutBench() {
   BenchResult result;
   result.op_name = "ASYNC_PUT";
   result.total_ops = total_ops;
+  result.error_ops = error_ops.load();
   result.total_bytes = static_cast<uint64_t>(total_ops) * options_.block_size;
   result.total_time_ms = total_time_ms;
   result.avg_latency_us = avg_latency;
@@ -512,8 +569,8 @@ void BlockAccessBench::RunGetBench() {
   uint32_t total_ops = options_.num_ops;
 
   std::vector<LatencyHistogram> thread_histograms(num_threads);
+  std::atomic<uint32_t> error_ops{0};
 
-  // 使用缓存行对齐的预分配内存池，避免 false sharing 和动态分配
   const size_t cache_line_size = 64;
   const size_t aligned_block_size =
       (options_.block_size + cache_line_size - 1) & ~(cache_line_size - 1);
@@ -526,22 +583,27 @@ void BlockAccessBench::RunGetBench() {
   threads.reserve(num_threads);
   for (uint32_t t = 0; t < num_threads; ++t) {
     threads.emplace_back([this, t, num_ops_per_thread, aligned_block_size,
-                          &thread_histograms, &read_buffer_pool, &progress]() {
-      // Set CPU affinity if enabled
+                          &thread_histograms, &read_buffer_pool, &error_ops,
+                          &progress]() {
       if (options_.bind_to_cpu) {
         SetThreadAffinity(t);
       }
 
       auto& histogram = thread_histograms[t];
-      // 每个线程使用独立的缓存行对齐 buffer
       char* buffer = &read_buffer_pool[t * aligned_block_size];
+      const char* expected = test_data_pool_[t].data();
 
       for (uint32_t i = 0; i < num_ops_per_thread; ++i) {
         auto key = keys_[(t * num_ops_per_thread) + i];
         auto op_start = Timer::now();
-        // 使用 Range 接口读取完整 block，避免 std::string 内存分配
         auto s = accesser_->Range(key, 0, options_.block_size, buffer);
         auto op_end = Timer::now();
+        IF_UNLIKELY(!s.ok()) {
+          error_ops.fetch_add(1, std::memory_order_relaxed);
+        } else if (options_.verify &&
+                   std::memcmp(buffer, expected, options_.block_size) != 0) {
+          error_ops.fetch_add(1, std::memory_order_relaxed);
+        }
         double latency_us =
             std::chrono::duration_cast<std::chrono::microseconds>(op_end -
                                                                   op_start)
@@ -556,12 +618,10 @@ void BlockAccessBench::RunGetBench() {
     t.join();
   }
 
-  progress.Finish();
-
   auto end = Timer::now();
+  progress.Finish();
   double total_time_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
-          .count();
+      std::chrono::duration<double, std::milli>(end - start).count();
 
   LatencyHistogram combined_histogram;
   for (auto& histo : thread_histograms) {
@@ -573,6 +633,7 @@ void BlockAccessBench::RunGetBench() {
   BenchResult result;
   result.op_name = "GET";
   result.total_ops = total_ops;
+  result.error_ops = error_ops.load();
   result.total_bytes = static_cast<uint64_t>(total_ops) * options_.block_size;
   result.total_time_ms = total_time_ms;
   result.avg_latency_us = avg_latency;
@@ -588,85 +649,152 @@ void BlockAccessBench::RunGetBench() {
 
 void BlockAccessBench::RunAsyncGetBench() {
   uint32_t num_threads = options_.threads;
+  uint32_t num_ops_per_thread = options_.num_ops_per_thread;
   uint32_t total_ops = options_.num_ops;
-  std::vector<uint64_t> latencies(total_ops);
+  uint32_t iodepth = std::max<uint32_t>(1, options_.iodepth);
 
-  FastSemaphore semaphore(num_threads);
-  pending_ops_ = total_ops;
+  const size_t cache_line_size = 64;
+  const size_t aligned_block_size =
+      (options_.block_size + cache_line_size - 1) & ~(cache_line_size - 1);
 
-  std::vector<char*> read_buffers(num_threads);
-  for (auto& buf : read_buffers) {
-    buf = new char[options_.block_size];
+  std::vector<std::vector<uint64_t>> thread_latencies(
+      num_threads, std::vector<uint64_t>(num_ops_per_thread, 0));
+  std::vector<std::vector<char>> thread_buf_pools(num_threads);
+  for (uint32_t t = 0; t < num_threads; ++t) {
+    thread_buf_pools[t].resize(iodepth * aligned_block_size, 0);
   }
-  std::vector<uint32_t> available_slots;
-  available_slots.reserve(num_threads);
-  for (uint32_t i = 0; i < num_threads; ++i) {
-    available_slots.push_back(i);
-  }
-  std::mutex slot_mutex;
-
+  std::atomic<uint32_t> error_ops{0};
   ProgressTracker progress(total_ops, "ASYNC_GET", options_.block_size);
 
   auto start = Timer::now();
 
-  for (uint32_t i = 0; i < total_ops; ++i) {
-    semaphore.acquire();
+  std::vector<std::thread> threads;
+  threads.reserve(num_threads);
+  for (uint32_t t = 0; t < num_threads; ++t) {
+    threads.emplace_back([this, t, num_ops_per_thread, iodepth,
+                          aligned_block_size, &thread_latencies,
+                          &thread_buf_pools, &error_ops, &progress]() {
+      if (options_.bind_to_cpu) {
+        SetThreadAffinity(t);
+      }
 
-    uint32_t slot;
-    {
-      std::lock_guard<std::mutex> lock(slot_mutex);
-      CHECK(!available_slots.empty());
-      slot = available_slots.back();
-      available_slots.pop_back();
-    }
-    auto key = keys_[i];
+      auto& latencies = thread_latencies[t];
+      const char* expected = test_data_pool_[t].data();
 
-    auto context = std::make_shared<GetObjectAsyncContext>(key);
-    context->offset = 0;
-    context->len = options_.block_size;
-    context->buf = read_buffers[slot];
-    context->start_time = std::chrono::duration_cast<std::chrono::microseconds>(
-                              Timer::now().time_since_epoch())
-                              .count();
+      auto& buf_pool = thread_buf_pools[t];
+      const bool use_bitmask = (iodepth <= 64);
+      std::atomic<uint64_t> free_mask{
+          iodepth >= 64 ? ~0ULL : ((1ULL << iodepth) - 1ULL)};
+      std::vector<uint32_t> free_slots;
+      std::mutex slot_mu;
+      if (!use_bitmask) {
+        free_slots.reserve(iodepth);
+        for (uint32_t s = 0; s < iodepth; ++s) {
+          free_slots.push_back(s);
+        }
+      }
 
-    context->cb =
-        [this, i, slot, &latencies, &available_slots, &slot_mutex, &semaphore,
-         &progress](const std::shared_ptr<GetObjectAsyncContext>& ctx) {
+      FastSemaphore sem(static_cast<int>(iodepth));
+      std::atomic<uint32_t> remaining{num_ops_per_thread};
+      std::mutex done_mu;
+      std::condition_variable done_cv;
+
+      for (uint32_t i = 0; i < num_ops_per_thread; ++i) {
+        sem.acquire();
+
+        uint32_t slot = 0;
+        if (use_bitmask) {
+          uint64_t m = free_mask.load(std::memory_order_acquire);
+          while (true) {
+            IF_UNLIKELY(m == 0) {
+              m = free_mask.load(std::memory_order_acquire);
+              continue;
+            }
+            slot = static_cast<uint32_t>(__builtin_ctzll(m));
+            if (free_mask.compare_exchange_weak(
+                    m, m & ~(1ULL << slot), std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+              break;
+            }
+          }
+        } else {
+          std::lock_guard<std::mutex> lock(slot_mu);
+          slot = free_slots.back();
+          free_slots.pop_back();
+        }
+
+        const auto& key = keys_[(t * num_ops_per_thread) + i];
+        auto context = std::make_shared<GetObjectAsyncContext>(key);
+        context->offset = 0;
+        context->len = options_.block_size;
+        context->buf = &buf_pool[slot * aligned_block_size];
+        context->start_time =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                Timer::now().time_since_epoch())
+                .count();
+
+        context->cb = [this, i, slot, use_bitmask, expected, &latencies,
+                       &free_mask, &free_slots, &slot_mu, &sem, &remaining,
+                       &done_mu, &done_cv, &error_ops, &progress](
+                          const std::shared_ptr<GetObjectAsyncContext>& ctx) {
           auto end = std::chrono::duration_cast<std::chrono::microseconds>(
                          Timer::now().time_since_epoch())
                          .count();
           latencies[i] = static_cast<uint64_t>(end - ctx->start_time);
-          progress.Increment();
-          {
-            std::lock_guard<std::mutex> lock(slot_mutex);
-            available_slots.push_back(slot);
+          IF_UNLIKELY(!ctx->status.ok() ||
+                          ctx->actual_len != options_.block_size) {
+            if (error_ops.fetch_add(1, std::memory_order_relaxed) == 0) {
+              LOG(ERROR) << "ASYNC_GET error key=" << ctx->origin_key
+                         << " status=" << ctx->status.ToString()
+                         << " actual_len=" << ctx->actual_len
+                         << " expected_len=" << options_.block_size;
+            }
+          } else if (options_.verify &&
+                     std::memcmp(ctx->buf, expected, options_.block_size) != 0) {
+            error_ops.fetch_add(1, std::memory_order_relaxed);
           }
-          semaphore.release();
-          {
-            std::lock_guard<std::mutex> lock(mtx_);
-            pending_ops_--;
+          if (use_bitmask) {
+            free_mask.fetch_or(1ULL << slot, std::memory_order_release);
+          } else {
+            std::lock_guard<std::mutex> lock(slot_mu);
+            free_slots.push_back(slot);
           }
-          cv_.notify_one();
+          sem.release();
+          if ((i & 63) == 63) {
+            progress.Add(64);
+          }
+          if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard<std::mutex> lock(done_mu);
+            done_cv.notify_one();
+          }
         };
 
-    accesser_->AsyncGet(key, context);
+        accesser_->AsyncGet(key, context);
+      }
+
+      if (remaining.load(std::memory_order_acquire) > 0) {
+        std::unique_lock<std::mutex> lock(done_mu);
+        done_cv.wait(lock, [&]() {
+          return remaining.load(std::memory_order_acquire) == 0;
+        });
+      }
+    });
   }
 
-  WaitAsync();
-  progress.Finish();
-
-  for (auto* buf : read_buffers) {
-    delete[] buf;
+  for (auto& t : threads) {
+    t.join();
   }
 
   auto end = Timer::now();
+  progress.Finish();
   double total_time_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
-          .count();
+      std::chrono::duration<double, std::milli>(end - start).count();
 
   LatencyHistogram combined_histogram;
-  for (uint64_t latency : latencies) {
-    combined_histogram.addLatency(latency);
+  for (const auto& lats : thread_latencies) {
+    for (uint64_t latency : lats) {
+      combined_histogram.addLatency(latency);
+    }
   }
 
   double avg_latency = combined_histogram.getAverageMicroSec() / 1000.0;
@@ -674,6 +802,7 @@ void BlockAccessBench::RunAsyncGetBench() {
   BenchResult result;
   result.op_name = "ASYNC_GET";
   result.total_ops = total_ops;
+  result.error_ops = error_ops.load();
   result.total_bytes = static_cast<uint64_t>(total_ops) * options_.block_size;
   result.total_time_ms = total_time_ms;
   result.avg_latency_us = avg_latency;
@@ -700,6 +829,7 @@ void BlockAccessBench::RunRangeBench() {
       (range_size + cache_line_size - 1) & ~(cache_line_size - 1);
 
   std::vector<LatencyHistogram> thread_histograms(num_threads);
+  std::atomic<uint32_t> error_ops{0};
 
   std::vector<char> range_buffer_pool(num_threads * aligned_range_size);
 
@@ -711,21 +841,26 @@ void BlockAccessBench::RunRangeBench() {
   for (uint32_t t = 0; t < num_threads; ++t) {
     threads.emplace_back([this, t, num_ops_per_thread, range_size,
                           aligned_range_size, &thread_histograms,
-                          &range_buffer_pool, &progress]() {
-      // Set CPU affinity if enabled
+                          &range_buffer_pool, &error_ops, &progress]() {
       if (options_.bind_to_cpu) {
         SetThreadAffinity(t);
       }
 
       auto& histogram = thread_histograms[t];
-      // 每个线程使用独立的 buffer，对齐到缓存行
       char* buffer = &range_buffer_pool[t * aligned_range_size];
+      const char* expected = test_data_pool_[t].data();
 
       for (uint32_t i = 0; i < num_ops_per_thread; ++i) {
         auto key = keys_[(t * num_ops_per_thread) + i];
         auto op_start = Timer::now();
         auto s = accesser_->Range(key, 0, range_size, buffer);
         auto op_end = Timer::now();
+        IF_UNLIKELY(!s.ok()) {
+          error_ops.fetch_add(1, std::memory_order_relaxed);
+        } else if (options_.verify &&
+                   std::memcmp(buffer, expected, range_size) != 0) {
+          error_ops.fetch_add(1, std::memory_order_relaxed);
+        }
         double latency_us =
             std::chrono::duration_cast<std::chrono::microseconds>(op_end -
                                                                   op_start)
@@ -740,12 +875,10 @@ void BlockAccessBench::RunRangeBench() {
     t.join();
   }
 
-  progress.Finish();
-
   auto end = Timer::now();
+  progress.Finish();
   double total_time_ms =
-      std::chrono::duration_cast<std::chrono::milliseconds>(end - start)
-          .count();
+      std::chrono::duration<double, std::milli>(end - start).count();
 
   LatencyHistogram combined_histogram;
   for (auto& histo : thread_histograms) {
@@ -757,6 +890,7 @@ void BlockAccessBench::RunRangeBench() {
   BenchResult result;
   result.op_name = "RANGE";
   result.total_ops = total_ops;
+  result.error_ops = error_ops.load();
   result.total_bytes = static_cast<uint64_t>(total_ops) * range_size;
   result.total_time_ms = total_time_ms;
   result.avg_latency_us = avg_latency;

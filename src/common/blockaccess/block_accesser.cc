@@ -24,6 +24,7 @@
 #include "common/blockaccess/block_access_log.h"
 #include "common/blockaccess/fake/fake_accesser.h"
 #include "common/blockaccess/files/file_accesser.h"
+#include "common/blockaccess/daos/daos_accesser.h"
 #include "common/blockaccess/rados/rados_accesser.h"
 #include "common/blockaccess/s3/s3_accesser.h"
 #include "common/metrics/blockaccess/block_accesser.h"
@@ -64,6 +65,10 @@ Status BlockAccesserImpl::Init() {
     } else if (options_.type == AccesserType::kRados) {
       data_accesser_ = std::make_unique<RadosAccesser>(options_.rados_options);
       container_name_ = options_.rados_options.pool_name;
+    } else if (options_.type == AccesserType::kDaos) {
+      data_accesser_ = std::make_unique<DaosAccesser>(options_.daos_options);
+      container_name_ = options_.daos_options.pool + "/" +
+                        options_.daos_options.container;
     } else if (options_.type == AccesserType::kLocalFile) {
       data_accesser_ =
           std::make_unique<FileAccesser>(options_.file_options.path);
@@ -151,32 +156,45 @@ void BlockAccesserImpl::AsyncPut(
 
   auto origin_cb = std::move(context->cb);
 
-  // Capture key for the log guard so logging shows the key actually
-  // requested by this call (post-wrapper transforms), independent of any
-  // ctx->origin_key value the caller may have set.
-  context->cb = [this, start_us, key, origin = std::move(origin_cb)](
-                    const std::shared_ptr<PutObjectAsyncContext>& ctx) {
-    // Snapshot this attempt before invoking the caller. The caller may enqueue
-    // a retry immediately, and that retry reuses and rewrites the same context.
-    Status attempt_status = ctx->status;
-    const size_t payload_size = ctx->payload.Size();
-    {
-      BlockAccessLogGuard log(start_us, [key, payload_size, attempt_status]() {
-        return fmt::format("async_put_block ({}, {}) : {}", key, payload_size,
-                           attempt_status.ToString());
-      });
-      MetricGuard<Status> guard(&attempt_status, &g_block_metric.write_block,
-                                payload_size, start_us);
-
-      block_put_async_num << -1;
-      inflight_bytes_throttle_->OnComplete(payload_size);
-    }
-
-    // NOTE: this is necessary because caller reuse context when retry
-    auto callback = origin;
-    ctx->cb = callback;
-    callback(ctx);
-  };
+  if (initialized && FLAGS_block_access_logging) {
+    context->cb = [this, start_us, key, origin = std::move(origin_cb)](
+                      const std::shared_ptr<PutObjectAsyncContext>& ctx) mutable {
+      Status attempt_status = ctx->status;
+      const size_t payload_size = ctx->payload.Size();
+      {
+        BlockAccessLogGuard log(start_us, [&key, payload_size, &attempt_status]() {
+          return fmt::format("async_put_block ({}, {}) : {}", key, payload_size,
+                             attempt_status.ToString());
+        });
+        MetricGuard<Status> guard(&attempt_status, &g_block_metric.write_block,
+                                  payload_size, start_us);
+        block_put_async_num << -1;
+        inflight_bytes_throttle_->OnComplete(payload_size);
+      }
+      auto callback = std::move(origin);
+      if (!attempt_status.ok()) {
+        ctx->cb = callback;
+      }
+      callback(ctx);
+    };
+  } else {
+    context->cb = [this, start_us, origin = std::move(origin_cb)](
+                      const std::shared_ptr<PutObjectAsyncContext>& ctx) mutable {
+      Status attempt_status = ctx->status;
+      const size_t payload_size = ctx->payload.Size();
+      {
+        MetricGuard<Status> guard(&attempt_status, &g_block_metric.write_block,
+                                  payload_size, start_us);
+        block_put_async_num << -1;
+        inflight_bytes_throttle_->OnComplete(payload_size);
+      }
+      auto callback = std::move(origin);
+      if (!attempt_status.ok()) {
+        ctx->cb = callback;
+      }
+      callback(ctx);
+    };
+  }
 
   if (throttle_) {
     throttle_->Add(false, context->payload.Size());
@@ -214,29 +232,47 @@ void BlockAccesserImpl::AsyncGet(
 
   auto origin_cb = std::move(context->cb);
 
-  context->cb = [this, start_us, key, origin = std::move(origin_cb)](
-                    const std::shared_ptr<GetObjectAsyncContext>& ctx) {
-    Status attempt_status = ctx->status;
-    const off_t offset = ctx->offset;
-    const size_t length = ctx->len;
-    {
-      BlockAccessLogGuard log(
-          start_us, [key, offset, length, attempt_status]() {
-            return fmt::format("async_get_block ({}, {}, {}) : {}", key, offset,
-                               length, attempt_status.ToString());
-          });
-      MetricGuard<Status> guard(&attempt_status, &g_block_metric.read_block,
-                                length, start_us);
-
-      block_get_async_num << -1;
-      inflight_bytes_throttle_->OnComplete(length);
-    }
-
-    // NOTE: this is necessary because caller reuse context when retry
-    auto callback = origin;
-    ctx->cb = callback;
-    callback(ctx);
-  };
+  if (initialized && FLAGS_block_access_logging) {
+    context->cb = [this, start_us, key, origin = std::move(origin_cb)](
+                      const std::shared_ptr<GetObjectAsyncContext>& ctx) mutable {
+      Status attempt_status = ctx->status;
+      const off_t offset = ctx->offset;
+      const size_t length = ctx->len;
+      {
+        BlockAccessLogGuard log(
+            start_us, [&key, offset, length, &attempt_status]() {
+              return fmt::format("async_get_block ({}, {}, {}) : {}", key, offset,
+                                 length, attempt_status.ToString());
+            });
+        MetricGuard<Status> guard(&attempt_status, &g_block_metric.read_block,
+                                  length, start_us);
+        block_get_async_num << -1;
+        inflight_bytes_throttle_->OnComplete(length);
+      }
+      auto callback = std::move(origin);
+      if (!attempt_status.ok()) {
+        ctx->cb = callback;
+      }
+      callback(ctx);
+    };
+  } else {
+    context->cb = [this, start_us, origin = std::move(origin_cb)](
+                      const std::shared_ptr<GetObjectAsyncContext>& ctx) mutable {
+      Status attempt_status = ctx->status;
+      const size_t length = ctx->len;
+      {
+        MetricGuard<Status> guard(&attempt_status, &g_block_metric.read_block,
+                                  length, start_us);
+        block_get_async_num << -1;
+        inflight_bytes_throttle_->OnComplete(length);
+      }
+      auto callback = std::move(origin);
+      if (!attempt_status.ok()) {
+        ctx->cb = callback;
+      }
+      callback(ctx);
+    };
+  }
 
   if (throttle_) {
     throttle_->Add(true, context->len);

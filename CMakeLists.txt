@@ -36,6 +36,7 @@ option(BRPC_ENABLE_CPU_PROFILER "Enable brpc cpu profiler" OFF)
 option(USE_CICD_BUILD "Mark the build as produced by CI/CD" OFF)
 
 option(ENABLE_COVERAGE "Enable GCC coverage instrumentation" OFF)
+option(WITH_LIBDAOS "Link libdaos and enable the DAOS block access backend" OFF)
 
 if(ENABLE_COVERAGE)
   if(NOT CMAKE_C_COMPILER_ID STREQUAL "GNU" OR
@@ -57,7 +58,7 @@ message("SYSTEM: ${CMAKE_HOST_SYSTEM_NAME} ${CMAKE_HOST_SYSTEM_PROCESSOR}")
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-set(CMAKE_EXE_LINKER_FLAGS "-static-libgcc -static-libstdc++")
+set(CMAKE_EXE_LINKER_FLAGS "-static-libgcc -static-libstdc++ -Xlinker --exclude-libs -Xlinker libibverbs.a,librdmacm.a")
 
 set(CMAKE_FIND_LIBRARY_SUFFIXES .a ${CMAKE_FIND_LIBRARY_SUFFIXES})
 message("CMAKE_FIND_LIBRARY_SUFFIXES: ${CMAKE_FIND_LIBRARY_SUFFIXES}")

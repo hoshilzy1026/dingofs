@@ -180,10 +180,17 @@ struct BenchOptions {
   std::string rados_user_name;
   std::string rados_key;
 
+  std::string daos_pool;
+  std::string daos_container;
+  std::string daos_sys;
+  std::string daos_oclass;
+
   uint32_t num_ops{10000};
   uint32_t num_ops_per_thread{10000};
   uint32_t threads{1};
+  uint32_t iodepth{1};
   uint32_t block_size{4194304};
+  bool verify{false};
 
   bool run_put{false};
   bool run_async_put{false};
@@ -200,7 +207,8 @@ struct BenchOptions {
 
 struct BenchResult {
   std::string op_name;
-  uint32_t total_ops;
+  uint32_t total_ops{0};
+  uint32_t error_ops{0};
   uint64_t total_bytes;
   double total_time_ms;
   double avg_latency_us;
