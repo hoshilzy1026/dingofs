@@ -21,6 +21,7 @@ add_library(vfs_metasystem_local_lib ${VFS_METASYSTEM_LOCAL_LIB_SRC})
 
 target_link_libraries(vfs_metasystem_local_lib
     PROTO_OBJS
+    daos_accesser
     dingofs_common
     gflags::gflags
     glog::glog

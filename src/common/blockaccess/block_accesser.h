@@ -92,6 +92,8 @@ class BlockAccesser {
   virtual void AsyncBatchDelete(
       const std::list<std::string>& keys,
       std::shared_ptr<BatchDeleteObjectAsyncContext> context) = 0;
+
+  virtual bool IsNonBlockingAsync() const { return false; }
 };
 
 class BlockAccesserImpl : public BlockAccesser {
@@ -131,6 +133,19 @@ class BlockAccesserImpl : public BlockAccesser {
   void AsyncBatchDelete(
       const std::list<std::string>& keys,
       std::shared_ptr<BatchDeleteObjectAsyncContext> context) override;
+
+  bool HasActiveThrottle() const {
+    const auto& t = options_.throttle_options;
+    return t.iopsTotalLimit > 0 || t.iopsReadLimit > 0 ||
+           t.iopsWriteLimit > 0 || t.bpsTotalMB > 0 || t.bpsReadMB > 0 ||
+           t.bpsWriteMB > 0 || t.maxAsyncRequestInflightBytes > 0;
+  }
+
+  bool IsNonBlockingAsync() const override {
+    return options_.type == AccesserType::kDaos &&
+           !FLAGS_use_fake_block_access && FLAGS_daos_inline_submit &&
+           !HasActiveThrottle();
+  }
 
  private:
   class AsyncRequestInflightBytesThrottle {

@@ -125,6 +125,11 @@ struct PutObjectAsyncContext {
   Status status;
 
   uint32_t retry{0};
+  // When > 0, non-blocking backends (e.g. DaosAccesser Reactor) retry
+  // transient/stale failures in-place without blocking threads. Leave 0 when
+  // an outer layer (such as blockcache::ObjectStorage) owns retries.
+  uint32_t max_retries{0};
+  bool backend_retried{false};
   PutObjectAsyncCallBack cb;
 };
 
@@ -146,6 +151,8 @@ struct GetObjectAsyncContext {
   size_t actual_len{0};
 
   uint32_t retry{0};
+  uint32_t max_retries{0};
+  bool backend_retried{false};
   GetObjectAsyncCallBack cb;
 };
 
@@ -162,8 +169,31 @@ struct DeleteObjectAsyncContext {
   Status status;
 
   uint32_t retry{0};
+  uint32_t max_retries{0};
+  bool backend_retried{false};
   DeleteObjectAsyncCallBack cb;
 };
+
+// Matches ObjectStorage::IsRetriable: fatal errors (ENOSPC, EACCES, EINVAL,
+// ENOENT, EOPNOTSUPP, Abort) fast-fail with zero retries; transient network,
+// timeout, I/O, and stale-handle errors are eligible for backoff retry.
+inline bool IsRetriableStorageStatus(const Status& status) {
+  return !status.ok() && !status.IsNotFound() && !status.IsNotSupport() &&
+         !status.IsAbort() && !status.IsStop() && !status.IsNoSpace() &&
+         !status.IsNoPermission() && !status.IsNoPermitted() &&
+         !status.IsInvalidParam();
+}
+
+inline uint64_t ComputeDirectRetryBackoffNs(uint32_t retry_attempt,
+                                            bool is_put) {
+  const uint64_t attempt = retry_attempt > 0 ? retry_attempt : 1;
+  const uint64_t ms = is_put ? (20ULL * attempt * attempt > 1000ULL
+                                    ? 1000ULL
+                                    : 20ULL * attempt * attempt)
+                             : (10ULL * attempt > 500ULL ? 500ULL
+                                                         : 10ULL * attempt);
+  return ms * 1000000ULL;
+}
 
 struct BatchDeleteObjectAsyncContext {
   // `origin_keys` is caller-side correlation/log only; backends MUST use the

@@ -23,6 +23,7 @@ target_link_libraries(test_blockcache_core
   PROTO_OBJS
 
   blockcache_core
+  blockcache_object
   blockcache_utils
 
   protobuf::libprotobuf

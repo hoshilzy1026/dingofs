@@ -65,6 +65,23 @@ Status StorageClient::GetOrCreate(uint64_t fs_id,
   return Status::OK();
 }
 
+bool StorageClient::TryGetExisting(uint64_t fs_id,
+                                   blockaccess::BlockAccesser** accesser) {
+  if (mds_client_ == nullptr) {
+    return GetOrCreate(fs_id, accesser).ok() && *accesser != nullptr;
+  }
+  std::shared_lock<std::shared_mutex> lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  auto it = accessers_.find(fs_id);
+  if (it == accessers_.end()) {
+    return false;
+  }
+  *accesser = it->second.get();
+  return *accesser != nullptr;
+}
+
 Status StorageClient::Create(uint64_t fs_id) {
   pb::mds::FsInfo fs_info;
   Status status = mds_client_->GetFSInfo(fs_id, &fs_info);

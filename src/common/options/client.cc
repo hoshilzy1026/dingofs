@@ -301,6 +301,16 @@ DEFINE_validator(vfs_trace_logging, &brpc::PassValidate);
 
 DEFINE_bool(vfs_use_fake_block_store, false, "use fake block store");
 
+DEFINE_bool(
+    vfs_direct_passthrough, true,
+    "bypass BlockCacheImpl and submit directly to non-blocking BlockAccesser "
+    "when cache_store=none and cache_group is empty");
+DEFINE_validator(vfs_direct_passthrough, brpc::PassValidate);
+
+DEFINE_uint32(vfs_direct_io_max_retries, 10,
+              "max retries for transient errors on direct passthrough I/O");
+DEFINE_validator(vfs_direct_io_max_retries, brpc::PassValidate);
+
 DEFINE_bool(vfs_block_store_access_log_enable, false,
             "enable block store access log");
 DEFINE_int64(vfs_block_store_access_log_threshold_us, 10 * 1000,

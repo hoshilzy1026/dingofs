@@ -30,6 +30,7 @@
 #include "mds/common/context.h"
 #include "mds/common/inflight_controller.h"
 #include "mds/common/status.h"
+#include "common/blockaccess/daos/daos_common.h"
 #include "mds/common/type.h"
 #include "mds/filesystem/chunk_cache.h"
 #include "mds/filesystem/dentry.h"
@@ -605,6 +606,10 @@ class FileSystemSet {
   Status GetDelSlices(uint32_t fs_id, std::vector<TrashSliceList>& delslices);
   Status GetFsOpLogs(uint32_t fs_id, std::vector<FsOpLog>& fs_op_logs);
   Status GetSliceRefs(std::vector<SliceRefEntry>& slice_refs);
+
+  bool QueryCachedDaosPoolSpace(const FsInfoEntry& fs_info,
+                                blockaccess::DaosPoolSpaceInfo* out_space,
+                                uint64_t* out_logical_avail_bytes);
 
   // load already exist filesystem
   bool LoadFileSystems();

@@ -94,6 +94,7 @@ enum StoreType : uint8_t {
   kS3 = 1,
   kRados = 2,
   kLocalFile = 3,
+  kDaos = 4,
 };
 
 inline std::string StoreType2Str(const StoreType& store_type) {
@@ -104,6 +105,8 @@ inline std::string StoreType2Str(const StoreType& store_type) {
       return "Rados";
     case kLocalFile:
       return "LocalFile";
+    case kDaos:
+      return "Daos";
     default:
       return "Unknown";
   }
@@ -128,11 +131,36 @@ struct LocalFileInfo {
   std::string path;
 };
 
+struct DaosInfo {
+  std::string sys_name;
+  std::string pool;
+  std::string pool_uuid;
+  std::string container;
+  std::string container_uuid;
+  bool exclusive_container{true};
+
+  uint32_t layout_version{1};
+  std::string otype{"DAOS_OT_MULTI_UINT64"};
+  uint32_t obj_shards{1024};
+  uint32_t dkey_buckets{64};
+  std::string rp_oclass{"RP_2G1"};
+  std::string ec_oclass{"EC_2P1G1"};
+  uint32_t ec_cell_sz{131072};
+  uint32_t full_stripe_bytes{262144};
+
+  uint32_t rd_fac{1};
+  uint32_t rd_lvl{2};
+  std::string csum{"crc32"};
+  uint32_t csum_chunk_size{32768};
+  bool csum_server_verify{true};
+};
+
 struct StorageInfo {
   StoreType store_type;
   S3Info s3_info;
   RadosInfo rados_info;
   LocalFileInfo file_info;
+  DaosInfo daos_info;
 };
 
 struct FsInfo {

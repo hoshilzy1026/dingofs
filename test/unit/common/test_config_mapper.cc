@@ -111,11 +111,89 @@ TEST(ConfigMapperTest, FillsLocalFileOptionsFromLocalFsInfo) {
   EXPECT_EQ(options.file_options.path, "/mnt/data");
 }
 
+TEST(ConfigMapperTest, FillsDaosOptionsFromDaosFsInfoExclusiveAndShared) {
+  pb::mds::FsInfo fs_info;
+  fs_info.set_fs_id(42);
+  fs_info.set_fs_name("daos-fs");
+  fs_info.set_fs_type(pb::mds::FsType::DAOS);
+  auto* d = fs_info.mutable_extra()->mutable_daos_info();
+  d->set_sys_name("daos_server");
+  d->set_pool("tank");
+  d->set_pool_uuid("11111111-2222-3333-4444-555555555555");
+  d->set_container("shared_cont");
+  d->set_container_uuid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  d->set_exclusive_container(false);
+  d->set_layout_version(1);
+  d->set_otype("DAOS_OT_MULTI_UINT64");
+  d->set_obj_shards(512);
+  d->set_dkey_buckets(32);
+  d->set_rp_oclass("S1");
+  d->set_ec_oclass("EC_4P2G1");
+  d->set_ec_cell_sz(65536);
+  d->set_full_stripe_bytes(262144);
+  d->set_rd_fac(0);  // explicit RF:0 must not be clobbered to 1
+  d->set_rd_lvl(1);
+  d->set_csum("crc64");
+  d->set_csum_chunk_size(65536);
+  d->set_csum_server_verify(false);
+
+  blockaccess::BlockAccessOptions options;
+  FillBlockAccessOption(fs_info, &options);
+
+  EXPECT_EQ(options.type, blockaccess::AccesserType::kDaos);
+  const auto& out = options.daos_options;
+  EXPECT_TRUE(out.use_fs_layout);
+  EXPECT_TRUE(out.verify_container_layout);
+  EXPECT_EQ(out.fs_id, 42u);
+  EXPECT_EQ(out.fs_name, "daos-fs");
+  EXPECT_EQ(out.sys, "daos_server");
+  EXPECT_EQ(out.pool, "tank");
+  EXPECT_EQ(out.EffectivePool(), "11111111-2222-3333-4444-555555555555");
+  EXPECT_EQ(out.EffectiveContainer(), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+  EXPECT_FALSE(out.exclusive_container);
+  EXPECT_EQ(out.obj_shards, 512u);
+  EXPECT_EQ(out.dkey_buckets, 32u);
+  EXPECT_EQ(out.rp_oclass, "S1");
+  EXPECT_EQ(out.ec_oclass, "EC_4P2G1");
+  EXPECT_EQ(out.ec_cell_sz, 65536u);
+  EXPECT_EQ(out.full_stripe_bytes, 262144u);
+  EXPECT_EQ(out.rd_fac, 0u);
+  EXPECT_EQ(out.rd_lvl, 1u);
+  EXPECT_EQ(out.csum, "crc64");
+  EXPECT_EQ(out.csum_chunk_size, 65536u);
+  EXPECT_FALSE(out.csum_server_verify);
+
+  // Verify defaults when optional fields are omitted.
+  pb::mds::FsInfo minimal_fs;
+  minimal_fs.set_fs_id(7);
+  minimal_fs.set_fs_name("min-daos");
+  minimal_fs.set_fs_type(pb::mds::FsType::DAOS);
+  minimal_fs.mutable_extra()->mutable_daos_info()->set_pool("p0");
+  minimal_fs.mutable_extra()->mutable_daos_info()->set_container("c0");
+
+  blockaccess::BlockAccessOptions min_opts;
+  FillBlockAccessOption(minimal_fs, &min_opts);
+  EXPECT_TRUE(min_opts.daos_options.exclusive_container);
+  EXPECT_EQ(min_opts.daos_options.rd_fac, 1u);
+  EXPECT_TRUE(min_opts.daos_options.csum_server_verify);
+  EXPECT_EQ(min_opts.daos_options.obj_shards, 1024u);
+  EXPECT_EQ(min_opts.daos_options.dkey_buckets, 64u);
+  EXPECT_EQ(min_opts.daos_options.EffectivePool(), "p0");
+  EXPECT_EQ(min_opts.daos_options.EffectiveContainer(), "c0");
+}
+
 TEST(ConfigMapperDeathTest, S3TypeWithoutS3InfoAborts) {
   pb::mds::FsInfo fs_info;
   fs_info.set_fs_type(pb::mds::FsType::S3);
   blockaccess::BlockAccessOptions options;
   EXPECT_DEATH(FillBlockAccessOption(fs_info, &options), "S3 info not set");
+}
+
+TEST(ConfigMapperDeathTest, DaosTypeWithoutDaosInfoAborts) {
+  pb::mds::FsInfo fs_info;
+  fs_info.set_fs_type(pb::mds::FsType::DAOS);
+  blockaccess::BlockAccessOptions options;
+  EXPECT_DEATH(FillBlockAccessOption(fs_info, &options), "DAOS info not set");
 }
 
 }  // namespace dingofs

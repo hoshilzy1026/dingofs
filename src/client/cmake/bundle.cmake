@@ -57,6 +57,7 @@ set(_DINGOFS_INTERNAL_LIBS
     s3_accesser
     aws_s3_adapter
     rados_accesser
+    daos_accesser
     blockaccess_options
     # utils
     dingofs_utils
@@ -124,6 +125,7 @@ add_custom_command(
             $<TARGET_FILE:s3_accesser>
             $<TARGET_FILE:aws_s3_adapter>
             $<TARGET_FILE:rados_accesser>
+            $<TARGET_FILE:daos_accesser>
             $<TARGET_FILE:blockaccess_options>
             $<TARGET_FILE:dingofs_utils>
             $<TARGET_FILE:dingofs_executor>

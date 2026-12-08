@@ -214,5 +214,28 @@ TEST(PrefixBlockAccesserTest, AsyncBatchDeleteRetryDoesNotAccumulatePrefix) {
   EXPECT_EQ(ctx->origin_keys, logical_keys);
 }
 
+TEST(PrefixBlockAccesserTest, FactoryBypassesPrefixWrapperForDaosOnly) {
+  BlockAccessOptions daos_opts;
+  daos_opts.type = AccesserType::kDaos;
+  daos_opts.daos_options.pool = "tank";
+  daos_opts.daos_options.container = "dingofs_1";
+
+  auto uptr = NewPrefixBlockAccesser("myfs", daos_opts);
+  ASSERT_NE(uptr, nullptr);
+  EXPECT_EQ(dynamic_cast<PrefixBlockAccesser*>(uptr.get()), nullptr);
+  EXPECT_NE(dynamic_cast<BlockAccesserImpl*>(uptr.get()), nullptr);
+
+  auto sptr = NewSharePrefixBlockAccesser("myfs", daos_opts);
+  ASSERT_NE(sptr, nullptr);
+  EXPECT_EQ(std::dynamic_pointer_cast<PrefixBlockAccesser>(sptr), nullptr);
+  EXPECT_NE(std::dynamic_pointer_cast<BlockAccesserImpl>(sptr), nullptr);
+
+  BlockAccessOptions local_opts;
+  local_opts.type = AccesserType::kLocalFile;
+  local_opts.file_options.path = "/tmp/dingofs_prefix_factory_check";
+  auto wrapped = NewPrefixBlockAccesser("myfs", local_opts);
+  EXPECT_NE(dynamic_cast<PrefixBlockAccesser*>(wrapped.get()), nullptr);
+}
+
 }  // namespace blockaccess
 }  // namespace dingofs

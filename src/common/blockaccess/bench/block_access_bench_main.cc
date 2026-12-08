@@ -64,46 +64,33 @@ Options:
   --daos_event_queues  DAOS event queues / poller threads (default: 4)
   --daos_array_chunk_size
                        Array chunk size in bytes (default: 1048576)
-  --daos_put_truncate  set_size after put so a shorter write truncates (default: true)
+  --daos_put_truncate  set_size after put so a shorter write truncates (default: false)
+  --daos_mode          Mode: array, sharded_obj, indep_array, indep_single,
+                       bucket_array, bucket_single (default: array)
+  --daos_dkey_mode     sharded_obj dkey layout: independent, bucket (default: independent)
+  --daos_dkey_buckets  dkey buckets per shard object in bucket mode (default: 256)
+  --daos_iod_type      sharded_obj IOD type: array, single (default: array)
+  --daos_dkey_slice_bytes
+                       Max bytes per slice in sharded_obj, 0 disables (default: 1048576)
+  --daos_obj_shards    Pre-opened shard objects in sharded_obj mode (default: 256)
+  --daos_otype         sharded_obj object type: multi_hashed, multi_uint64,
+                       dkey_uint64, akey_uint64 (default: multi_hashed)
+  --daos_akey_encoding sharded_obj bucket akey encoding: string, u64_seq,
+                       u64_splitmix64 (default: string)
 
   --threads            Number of threads (default: 1)
   --num_ops            Number of operations per thread (default: 10000)
   --block_size         Block size in bytes (default: 4194304)
+  --key_prefix         Key prefix for generated keys (default: block_)
+  --key_suffix         Optional key suffix appended to generated keys (default: empty)
+  --range_offset       Byte offset for range command (default: 0)
+  --range_size         Byte length for range command, 0 uses block_size (default: 0)
+  --start_at_epoch_ms  Synchronized wall-clock start timestamp in epoch ms (default: 0)
 
 Performance Options:
   --bind_to_cpu        Bind threads to specific CPU cores for better cache locality (default: false)
   --skip_prefill       Skip data prefill for GET benchmarks (use when data already exists)
   --log_dir            Log directory (default: /tmp)
-
-Example:
-  # 1. Write data first
-  )" << prog
-      << R"( put --access_type=file --num_ops=10000
-
-  # 2. Read existing data (avoid re-writing)
-  )" << prog
-      << R"( get --access_type=file --num_ops=10000 --skip_prefill
-
-  # Or combine in single run (no prefill needed)
-  )" << prog
-      << R"( put get --access_type=file --num_ops=10000
-
-Other Examples:
-  # File PUT benchmark
-  )" << prog
-      << R"( put --access_type=file --data_path=/tmp/bench_test --num_ops=10000
-
-  # S3 GET benchmark
-  )" << prog
-      << R"( get --access_type=s3 --s3_bucket=test --s3_endpoint=http://localhost:9000
-
-  # S3 async benchmark with thread pool
-  )" << prog
-      << R"( async_put --access_type=s3 --s3_bucket=test --s3_endpoint=http://localhost:9000 --s3_use_thread_pool --s3_async_thread_num=32
-
-  # DAOS async put. Requires a build with -DWITH_LIBDAOS=ON.
-  )" << prog
-      << R"( async_put --access_type=daos --daos_pool=pool1 --daos_cont=cont1 --daos_oclass=SX --threads=32 --num_ops=1000
 )";
 }
 
@@ -131,6 +118,13 @@ DEFINE_uint32(threads, 1, "Number of threads");
 DEFINE_uint32(iodepth, 1, "Max in-flight async ops per thread (async_put/async_get)");
 DEFINE_bool(verify, false, "Verify read data matches written pattern");
 DEFINE_uint32(num_ops, 10000, "Number of operations per thread");
+DEFINE_string(key_prefix, "block_", "Key prefix for generated block keys");
+DEFINE_string(key_suffix, "", "Optional suffix appended to generated block keys");
+DEFINE_uint64(range_offset, 0, "Byte offset for range command");
+DEFINE_uint32(range_size, 0,
+              "Read length in bytes for range command (0 uses --block_size)");
+DEFINE_uint64(start_at_epoch_ms, 0,
+              "Optional epoch-millisecond timestamp for synchronized multi-client I/O start");
 DEFINE_uint32(block_size, 4194304, "Block size in bytes (default: 4MB)");
 DEFINE_validator(block_size, [](const char* /*name*/, uint32_t value) {
   return value > 0;
@@ -236,6 +230,11 @@ class BlockAccessBenchTool {
 
     // Performance options
     opts.bind_to_cpu = FLAGS_bind_to_cpu;
+    opts.key_prefix = FLAGS_key_prefix;
+    opts.key_suffix = FLAGS_key_suffix;
+    opts.range_offset = FLAGS_range_offset;
+    opts.range_size = FLAGS_range_size;
+    opts.start_at_epoch_ms = FLAGS_start_at_epoch_ms;
     opts.skip_prefill = FLAGS_skip_prefill;
     opts.prefill_delay_sec = FLAGS_prefill_delay_sec;
 

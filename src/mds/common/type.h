@@ -170,6 +170,30 @@ struct LocalFileInfo {
   std::string path;
 };
 
+struct DaosInfo {
+  std::string sys_name;
+  std::string pool;
+  std::string pool_uuid;
+  std::string container;
+  std::string container_uuid;
+  bool exclusive_container{true};
+
+  uint32_t layout_version{1};
+  std::string otype{"DAOS_OT_MULTI_UINT64"};
+  uint32_t obj_shards{1024};
+  uint32_t dkey_buckets{64};
+  std::string rp_oclass{"RP_2G1"};
+  std::string ec_oclass{"EC_2P1G1"};
+  uint32_t ec_cell_sz{0};
+  uint32_t full_stripe_bytes{0};
+
+  uint32_t rd_fac{1};
+  uint32_t rd_lvl{2};
+  std::string csum{"crc32"};
+  uint32_t csum_chunk_size{32768};
+  bool csum_server_verify{true};
+};
+
 struct AttrVersionVec;
 
 struct AttrWithMutation {

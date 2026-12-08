@@ -145,6 +145,8 @@ DECLARE_bool(vfs_trace_logging);
 
 // block store
 DECLARE_bool(vfs_use_fake_block_store);
+DECLARE_bool(vfs_direct_passthrough);
+DECLARE_uint32(vfs_direct_io_max_retries);
 DECLARE_bool(vfs_block_store_access_log_enable);
 DECLARE_int64(vfs_block_store_access_log_threshold_us);
 

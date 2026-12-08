@@ -41,6 +41,8 @@ class StorageClient {
 
   virtual Status GetOrCreate(uint64_t fs_id,
                              blockaccess::BlockAccesser** accesser);
+  virtual bool TryGetExisting(uint64_t fs_id,
+                              blockaccess::BlockAccesser** accesser);
 
   bool running() const { return running_.load(std::memory_order_relaxed); }
 

@@ -957,6 +957,9 @@ static StoreType ToStoreType(pb::mds::FsType fs_type) {
     case pb::mds::FsType::LOCALFILE:
       return StoreType::kLocalFile;
 
+    case pb::mds::FsType::DAOS:
+      return StoreType::kDaos;
+
     default:
       CHECK(false) << "unknown fs type: " << pb::mds::FsType_Name(fs_type);
   }
@@ -1009,6 +1012,13 @@ Status MemoryMetaSystem::GetFsInfo(ContextSPtr, FsInfo* fs_info) {
         << "fs type is LocalFile, but file info is not set";
 
     fs_info->storage_info.file_info.path = fs_info_.extra().file_info().path();
+
+  } else if (fs_info->storage_info.store_type == StoreType::kDaos) {
+    CHECK(fs_info_.extra().has_daos_info())
+        << "fs type is Daos, but daos info is not set";
+
+    fs_info->storage_info.daos_info =
+        meta::Helper::ToDaosInfo(fs_info_.extra().daos_info());
 
   }
 

@@ -53,6 +53,26 @@ DEFINE_string(rados_mon_host, "", "rados mon host");
 DEFINE_string(rados_key, "", "rados key");
 DEFINE_string(rados_cluster_name, "", "rados cluster name");
 
+DEFINE_string(daos_pool, "", "daos pool label or UUID");
+DEFINE_string(daos_container, "", "daos container label or UUID (empty = auto dingofs_<fs_id>)");
+DEFINE_string(daos_sys_name, "", "daos system name (empty = default)");
+DEFINE_bool(daos_exclusive_container, true,
+            "createfs: true for 1 FS = 1 dedicated container, false for shared pre-created container");
+DEFINE_string(daos_fs_otype, "DAOS_OT_MULTI_UINT64", "createfs: daos object type");
+DEFINE_uint32(daos_fs_shards, 1024, "createfs: number of sharded DAOS OIDs (power of 2)");
+DEFINE_uint32(daos_fs_buckets, 64, "createfs: number of dkey buckets per OID (power of 2)");
+DEFINE_string(daos_rp_oclass, "RP_2G1", "createfs: daos replica object class for small blocks");
+DEFINE_string(daos_ec_oclass, "EC_2P1G1", "createfs: daos EC object class for full-stripe blocks (or NONE)");
+DEFINE_uint32(daos_ec_cell_sz, 0,
+              "createfs: daos container EC cell size in bytes "
+              "(0 = 131072 for new exclusive container, or inherit existing container)");
+DEFINE_uint32(daos_full_stripe_bytes, 0, "createfs: dual-redundancy threshold in bytes (0 = k * ec_cell_sz)");
+DEFINE_uint32(daos_rd_fac, 1, "createfs: daos container redundancy factor (RF1=1, RF2=2)");
+DEFINE_uint32(daos_rd_lvl, 2, "createfs: daos container fault-domain level (RANK=1, NODE=2)");
+DEFINE_string(daos_csum, "crc32", "createfs: daos checksum algorithm (crc32/crc64/crc16/adler32/off)");
+DEFINE_uint32(daos_csum_chunk_size, 32768, "createfs: daos checksum chunk size in bytes");
+DEFINE_bool(daos_csum_server_verify, true, "createfs: daos server verify checksum on write");
+
 DEFINE_string(fs_name, "", "filesystem name");
 DEFINE_uint32(fs_id, 0, "filesystem id (0: unset)");
 DEFINE_string(fs_partition_type, "mono", "createfs: fs partition type, mono or parent_hash");
@@ -186,10 +206,11 @@ Commands (key options in brackets):
   Filesystem (MDS)
     createfs   [fs_name fs_id fs_partition_type chunk_size block_size num
                 trash_days immediate_trash_quota enable_uid_gid_map
-                enable_dir_stats s3_*|rados_*|storage_path]
+                enable_dir_stats s3_*|rados_*|daos_*|storage_path]
     deletefs   [fs_name is_force keep_data immediately]
     getfs / listfs / getmdslist           [fs_name]
-    updatefs / updatefss3info / updatefsradosinfo   [fs_name s3_*|rados_*]
+    updatefs / updatefss3info / updatefsradosinfo / updatefsdaosinfo
+               [fs_name s3_*|rados_*|daos_sys_name]
     updatefstrashdays / updatefsenableuidgidmap / updatefsenabledirstats
                [fs_name trash_days|enable_uid_gid_map|enable_dir_stats]
     joinfs / quitfs                       [fs_name|fs_id mds_id_list]
@@ -219,7 +240,8 @@ Commands (key options in brackets):
   Store (coordinator, offline maintenance)
     createmetatable / createfsstatstable / createalltable
     dropmetatable / dropfsstatstable / dropfsmetatable [fs_id]
-    updatefss3infobystore / updatefsradosinfobystore [fs_name s3_*|rados_*]
+    updatefss3infobystore / updatefsradosinfobystore / updatefsdaosinfobystore
+               [fs_name s3_*|rados_*|daos_sys_name]
     deletemds [mds_id_list]   tree [fs_id]   (uses cluster_id, storage_engine)
 )",
     .examples =
@@ -389,6 +411,24 @@ int main(int argc, char* argv[]) {
     rados_info.key = FLAGS_rados_key;
     rados_info.cluster_name = FLAGS_rados_cluster_name;
 
+    auto& daos_info = options.daos_info;
+    daos_info.sys_name = FLAGS_daos_sys_name;
+    daos_info.pool = FLAGS_daos_pool;
+    daos_info.container = FLAGS_daos_container;
+    daos_info.exclusive_container = FLAGS_daos_exclusive_container;
+    daos_info.otype = FLAGS_daos_fs_otype;
+    daos_info.obj_shards = FLAGS_daos_fs_shards;
+    daos_info.dkey_buckets = FLAGS_daos_fs_buckets;
+    daos_info.rp_oclass = FLAGS_daos_rp_oclass;
+    daos_info.ec_oclass = FLAGS_daos_ec_oclass;
+    daos_info.ec_cell_sz = FLAGS_daos_ec_cell_sz;
+    daos_info.full_stripe_bytes = FLAGS_daos_full_stripe_bytes;
+    daos_info.rd_fac = FLAGS_daos_rd_fac;
+    daos_info.rd_lvl = FLAGS_daos_rd_lvl;
+    daos_info.csum = FLAGS_daos_csum;
+    daos_info.csum_chunk_size = FLAGS_daos_csum_chunk_size;
+    daos_info.csum_server_verify = FLAGS_daos_csum_server_verify;
+
     if (dingofs::mds::client::MdsCommandRunner::Run(options, FLAGS_mds_addr,
                                                     lower_cmd, FLAGS_fs_id)) {
       return dingofs::mds::client::GetOutputExitCode();
@@ -421,6 +461,10 @@ int main(int argc, char* argv[]) {
     rados_info.mon_host = FLAGS_rados_mon_host;
     rados_info.key = FLAGS_rados_key;
     rados_info.cluster_name = FLAGS_rados_cluster_name;
+
+    options.daos_info.sys_name = FLAGS_daos_sys_name;
+    options.daos_info.pool = FLAGS_daos_pool;
+    options.daos_info.container = FLAGS_daos_container;
 
     if (dingofs::mds::client::StoreCommandRunner::Run(
             options, GetDefaultCoorAddrPath(), lower_cmd)) {

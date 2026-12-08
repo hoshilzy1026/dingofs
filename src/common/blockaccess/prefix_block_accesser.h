@@ -117,6 +117,10 @@ class PrefixBlockAccesser : public BlockAccesser {
     inner_->AsyncBatchDelete(prefixed_keys, std::move(context));
   }
 
+  bool IsNonBlockingAsync() const override {
+    return inner_->IsNonBlockingAsync();
+  }
+
  private:
   std::string PrefixKey(const std::string& key) const {
     return prefix_ + "/" + key;
@@ -128,11 +132,17 @@ class PrefixBlockAccesser : public BlockAccesser {
 
 inline BlockAccesserUPtr NewPrefixBlockAccesser(
     const std::string& prefix, const BlockAccessOptions& options) {
+  if (options.type == AccesserType::kDaos) {
+    return NewBlockAccesser(options);
+  }
   return std::make_unique<PrefixBlockAccesser>(prefix, options);
 }
 
 inline BlockAccesserSPtr NewSharePrefixBlockAccesser(
     const std::string& prefix, const BlockAccessOptions& options) {
+  if (options.type == AccesserType::kDaos) {
+    return NewShareBlockAccesser(options);
+  }
   return std::make_shared<PrefixBlockAccesser>(prefix, options);
 }
 

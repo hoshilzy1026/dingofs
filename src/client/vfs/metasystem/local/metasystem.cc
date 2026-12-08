@@ -26,6 +26,7 @@
 
 #include "bthread/mutex.h"
 #include "client/vfs/metasystem/mds/helper.h"
+#include "common/blockaccess/daos/daos_accesser.h"
 #include "common/directory.h"
 #include "common/helper.h"
 #include "fmt/format.h"
@@ -61,6 +62,7 @@ const std::vector<std::string> kS3Params = {"ak", "sk", "endpoint",
                                             "bucketname"};
 const std::vector<std::string> kRadosParams = {"key", "username", "mon", "pool",
                                                "cluster"};
+const std::vector<std::string> kDaosParams = {"pool"};
 
 static uint64_t ToTimestamp(const struct timespec& ts) {
   return (ts.tv_sec * 1000000000) + ts.tv_nsec;
@@ -1689,6 +1691,13 @@ Status LocalMetaSystem::GetFsInfo(ContextSPtr, FsInfo* fs_info) {
     fs_info->storage_info.file_info =
         meta::Helper::ToLocalFileInfo(fs_info_.extra().file_info());
 
+  } else if (fs_info->storage_info.store_type == StoreType::kDaos) {
+    CHECK(fs_info_.extra().has_daos_info())
+        << "fs type is Daos, but daos info is not set";
+
+    fs_info->storage_info.daos_info =
+        meta::Helper::ToDaosInfo(fs_info_.extra().daos_info());
+
   } else {
     return Status::InvalidParam("unknown fs type");
   }
@@ -1717,6 +1726,13 @@ bool LocalMetaSystem::GetDescription(Json::Value& value) {
   fs_info["rados_user_name"] = fs_info_entry.extra().rados_info().user_name();
   fs_info["rados_cluster_name"] =
       fs_info_entry.extra().rados_info().cluster_name();
+  if (fs_info_entry.extra().has_daos_info()) {
+    const auto& d = fs_info_entry.extra().daos_info();
+    fs_info["daos_pool"] = d.pool();
+    fs_info["daos_pool_uuid"] = d.pool_uuid();
+    fs_info["daos_container"] = d.container();
+    fs_info["daos_container_uuid"] = d.container_uuid();
+  }
 
   value["fs_info"] = fs_info;
 
@@ -1792,6 +1808,88 @@ void LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
     rados_info->set_mon_host(storage_info_map["mon"]);
     rados_info->set_pool_name(storage_info_map["pool"]);
     rados_info->set_cluster_name(storage_info_map["cluster"]);
+  } else if (storage_it->second == "daos") {
+    for (const auto& param : kDaosParams) {
+      auto it = storage_info_map.find(param);
+      if (it == storage_info_map.end() || it->second.empty()) {
+        LOG(FATAL) << "Daos storage missing required param: " << param
+                   << ", storage_info: " << storage_info;
+      }
+    }
+
+    blockaccess::DaosOptions opts;
+    opts.use_fs_layout = true;
+    opts.fs_id = fs_info.fs_id();
+    opts.fs_name = fs_info.fs_name();
+    opts.pool = storage_info_map["pool"];
+    opts.ec_cell_sz = 0;  // 0 = 131072 for new container, or inherit existing
+    if (storage_info_map.count("sys")) opts.sys = storage_info_map["sys"];
+    if (storage_info_map.count("exclusive")) {
+      opts.exclusive_container = (storage_info_map["exclusive"] != "false" &&
+                                  storage_info_map["exclusive"] != "0");
+    }
+    if (storage_info_map.count("container")) {
+      opts.container = storage_info_map["container"];
+    } else if (opts.exclusive_container) {
+      opts.container = "dingofs_local_" + fs_info.fs_name();
+    }
+    if (storage_info_map.count("shards")) {
+      opts.obj_shards =
+          static_cast<uint32_t>(std::stoul(storage_info_map["shards"]));
+    }
+    if (storage_info_map.count("buckets")) {
+      opts.dkey_buckets =
+          static_cast<uint32_t>(std::stoul(storage_info_map["buckets"]));
+    }
+    if (storage_info_map.count("rp_oclass")) {
+      opts.rp_oclass = storage_info_map["rp_oclass"];
+    }
+    if (storage_info_map.count("ec_oclass")) {
+      opts.ec_oclass = storage_info_map["ec_oclass"];
+    }
+    if (storage_info_map.count("ec_cell_sz")) {
+      opts.ec_cell_sz =
+          static_cast<uint32_t>(std::stoul(storage_info_map["ec_cell_sz"]));
+    }
+    if (storage_info_map.count("rd_fac")) {
+      opts.rd_fac =
+          static_cast<uint32_t>(std::stoul(storage_info_map["rd_fac"]));
+    }
+    if (storage_info_map.count("rd_lvl")) {
+      opts.rd_lvl =
+          static_cast<uint32_t>(std::stoul(storage_info_map["rd_lvl"]));
+    }
+    if (storage_info_map.count("csum")) {
+      opts.csum = storage_info_map["csum"];
+    }
+
+    auto st = blockaccess::ProvisionDaosContainerForCreateFs(&opts, nullptr);
+    if (!st.IsOK()) {
+      LOG(FATAL) << "Failed to provision DAOS container for LocalMetaSystem: "
+                 << st.ToString();
+    }
+
+    fs_info.set_fs_type(pb::mds::FsType::DAOS);
+    auto* d = fs_info.mutable_extra()->mutable_daos_info();
+    d->set_sys_name(opts.sys);
+    d->set_pool(opts.pool);
+    d->set_pool_uuid(opts.pool_uuid);
+    d->set_container(opts.container);
+    d->set_container_uuid(opts.container_uuid);
+    d->set_exclusive_container(opts.exclusive_container);
+    d->set_layout_version(opts.layout_version);
+    d->set_otype(opts.otype);
+    d->set_obj_shards(opts.obj_shards);
+    d->set_dkey_buckets(opts.dkey_buckets);
+    d->set_rp_oclass(opts.rp_oclass);
+    d->set_ec_oclass(opts.ec_oclass);
+    d->set_ec_cell_sz(opts.ec_cell_sz);
+    d->set_full_stripe_bytes(opts.full_stripe_bytes);
+    d->set_rd_fac(opts.rd_fac);
+    d->set_rd_lvl(opts.rd_lvl);
+    d->set_csum(opts.csum);
+    d->set_csum_chunk_size(opts.csum_chunk_size);
+    d->set_csum_server_verify(opts.csum_server_verify);
   } else {
     LOG(FATAL) << "unknown storage type: " << storage_it->second
                << ", storage_info: " << storage_info;

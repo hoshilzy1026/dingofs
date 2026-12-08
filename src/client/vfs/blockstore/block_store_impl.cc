@@ -22,6 +22,7 @@
 #include <fmt/format.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
@@ -37,6 +38,7 @@
 #include "blockcache/object/object.h"
 #include "client/vfs/blockstore/block_store_access_log.h"
 #include "client/vfs/hub/vfs_hub.h"
+#include "common/blockaccess/accesser_common.h"
 #include "common/blockaccess/block_accesser.h"
 #include "common/options/cache.h"
 #include "common/options/client.h"
@@ -98,10 +100,32 @@ class BlockStoreImpl final : public BlockStore {
  private:
   static constexpr int64_t kSubmitRetryDelayUs = 100;
   static constexpr int64_t kSubmitRetryTimeoutUs = 60LL * 1000 * 1000;
+  static constexpr uint64_t kDirectRetrySliceUs = 10 * 1000;
 
+  struct DirectPutRetryArg {
+    BlockStoreImpl* self;
+    blockaccess::PutObjectAsyncContextSPtr ctx;
+  };
+
+  struct DirectGetRetryArg {
+    BlockStoreImpl* self;
+    blockaccess::GetObjectAsyncContextSPtr ctx;
+  };
+
+  static void ValidateBlockHandle(const BlockHandle& handle);
   static blockcache::BlockHandle ToCacheHandle(const BlockHandle& handle);
   static Status BuildBufferViews(const IOBuffer& data,
                                  std::vector<blockcache::BufferView>* views);
+  static Status BuildPayloadSegments(
+      const IOBuffer& data, std::vector<blockaccess::PayloadSegment>* segments);
+
+  void LeaveDirect() {
+    inflight_direct_.fetch_sub(1, std::memory_order_acq_rel);
+  }
+  bool ScheduleDirectPutRetry(blockaccess::PutObjectAsyncContextSPtr ctx);
+  static void* RunDirectPutRetry(void* raw);
+  bool ScheduleDirectGetRetry(blockaccess::GetObjectAsyncContextSPtr ctx);
+  static void* RunDirectGetRetry(void* raw);
 
   template <typename TrySubmit>
   void SubmitWithRetry(const blockcache::AsyncCallback& callback,
@@ -114,6 +138,9 @@ class BlockStoreImpl final : public BlockStore {
   std::atomic<bool> started_{false};
   std::atomic<bool> stopping_{false};
   std::atomic<int64_t> pending_{0};
+  bool direct_passthrough_{false};
+  blockaccess::BlockAccesser* direct_accesser_{nullptr};
+  std::atomic<int64_t> inflight_direct_{0};
   blockcache::MDSClientUPtr mds_client_;  // null without a cache group
   blockcache::StorageClientUPtr storage_client_;
   std::unique_ptr<blockcache::BlockCacheImpl> cache_;
@@ -135,6 +162,21 @@ Status BlockStoreImpl::Start() {
         block_size_, blockcache::kMaxBufferViews, page_size));
   }
 
+  blockaccess::BlockAccesser* accesser =
+      hub_ != nullptr ? hub_->GetBlockAccesser() : nullptr;
+  if (!EnableCache() && FLAGS_vfs_direct_passthrough && accesser != nullptr &&
+      accesser->IsNonBlockingAsync()) {
+    direct_accesser_ = accesser;
+    direct_passthrough_ = true;
+    stopping_.store(false, std::memory_order_release);
+    started_.store(true, std::memory_order_release);
+    LOG(INFO) << fmt::format(
+        "[vfs.blockstore] start in direct passthrough mode (fs_id={}, "
+        "max_retries={}), bypassing BlockCacheImpl",
+        fs_id_, FLAGS_vfs_direct_io_max_retries);
+    return Status::OK();
+  }
+
   blockcache::FLAGS_cache_dir_uuid = uuid_;
 
   blockcache::MDSClientUPtr mds_client;
@@ -147,7 +189,7 @@ Status BlockStoreImpl::Start() {
   }
 
   auto storage_client =
-      std::make_unique<HubStorageClient>(fs_id_, hub_->GetBlockAccesser());
+      std::make_unique<HubStorageClient>(fs_id_, accesser);
   storage_client->Start();
 
   auto block_cache = std::make_unique<blockcache::BlockCacheImpl>(
@@ -166,7 +208,8 @@ Status BlockStoreImpl::Start() {
   storage_client_ = std::move(storage_client);
   cache_ = std::move(block_cache);
 
-  started_ = true;
+  stopping_.store(false, std::memory_order_release);
+  started_.store(true, std::memory_order_release);
   return Status::OK();
 }
 
@@ -175,9 +218,18 @@ void BlockStoreImpl::Shutdown() {
     return;
   }
 
-  stopping_ = true;
+  stopping_.store(true, std::memory_order_seq_cst);
   while (pending_.load(std::memory_order_acquire) > 0) {
     bthread_usleep(1000);
+  }
+
+  if (direct_passthrough_) {
+    while (inflight_direct_.load(std::memory_order_acquire) > 0) {
+      bthread_usleep(1000);
+    }
+    direct_accesser_ = nullptr;
+    direct_passthrough_ = false;
+    return;
   }
 
   cache_->Shutdown();
@@ -194,7 +246,8 @@ void BlockStoreImpl::Shutdown() {
 void BlockStoreImpl::RangeAsync(ContextSPtr ctx, RangeReq req,
                                 StatusCallback callback) {
   auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::RangeAsync", ctx->GetTraceSpan());
+      "BlockStoreImpl::RangeAsync",
+      ctx != nullptr ? ctx->GetTraceSpan() : nullptr);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -209,6 +262,53 @@ void BlockStoreImpl::RangeAsync(ContextSPtr ctx, RangeReq req,
     cb(s);
   };
 
+  if (direct_passthrough_) {
+    ValidateBlockHandle(req.handle);
+    if (req.offset < 0 || (req.dst.len > 0 && req.dst.data() == nullptr)) {
+      wrapper(Status::InvalidParam("invalid range offset or buffer"));
+      return;
+    }
+
+    inflight_direct_.fetch_add(1, std::memory_order_seq_cst);
+    if (stopping_.load(std::memory_order_seq_cst)) {
+      {
+        auto done = std::move(wrapper);
+        done(Status::Stop("block store shutting down"));
+      }
+      LeaveDirect();
+      return;
+    }
+
+    auto get_ctx = std::make_shared<blockaccess::GetObjectAsyncContext>(
+        req.handle.StoreKey());
+    get_ctx->start_time = static_cast<uint64_t>(start_us);
+    get_ctx->offset = static_cast<off_t>(req.offset);
+    get_ctx->len = req.dst.len;
+    get_ctx->buf = reinterpret_cast<char*>(req.dst.data());
+    get_ctx->max_retries = FLAGS_vfs_direct_io_max_retries;
+    get_ctx->cb =
+        [this, wrapper = std::move(wrapper)](
+            const blockaccess::GetObjectAsyncContextSPtr& c) mutable {
+          if (!c->status.ok() && !c->backend_retried &&
+              blockaccess::IsRetriableStorageStatus(c->status) &&
+              c->retry < c->max_retries &&
+              !stopping_.load(std::memory_order_acquire)) {
+            ++c->retry;
+            if (ScheduleDirectGetRetry(c)) {
+              return;
+            }
+          }
+          {
+            auto done = std::move(wrapper);
+            done(c->status);
+          }
+          LeaveDirect();
+        };
+
+    direct_accesser_->AsyncGet(get_ctx->origin_key, get_ctx);
+    return;
+  }
+
   blockcache::BlockHandle handle = ToCacheHandle(req.handle);
   SubmitWithRetry(wrapper, [this, handle, &req, &wrapper]() {
     return cache_->AsyncGet(handle, static_cast<uint64_t>(req.offset),
@@ -220,7 +320,8 @@ void BlockStoreImpl::RangeAsync(ContextSPtr ctx, RangeReq req,
 void BlockStoreImpl::PutAsync(ContextSPtr ctx, PutReq req,
                               StatusCallback callback) {
   auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::PutAsync", ctx->GetTraceSpan());
+      "BlockStoreImpl::PutAsync",
+      ctx != nullptr ? ctx->GetTraceSpan() : nullptr);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -237,6 +338,53 @@ void BlockStoreImpl::PutAsync(ContextSPtr ctx, PutReq req,
 
         num_async_put_ << -1;
       };
+
+  if (direct_passthrough_) {
+    ValidateBlockHandle(req.handle);
+    std::vector<blockaccess::PayloadSegment> segments;
+    Status status = BuildPayloadSegments(req.data, &segments);
+    if (!status.ok()) {
+      wrapper(status);
+      return;
+    }
+
+    inflight_direct_.fetch_add(1, std::memory_order_seq_cst);
+    if (stopping_.load(std::memory_order_seq_cst)) {
+      {
+        auto done = std::move(wrapper);
+        done(Status::Stop("block store shutting down"));
+      }
+      LeaveDirect();
+      return;
+    }
+
+    auto put_ctx = std::make_shared<blockaccess::PutObjectAsyncContext>(
+        req.handle.StoreKey(),
+        blockaccess::PutPayload::Build(std::move(segments)));
+    put_ctx->start_time = static_cast<uint64_t>(start_us);
+    put_ctx->max_retries = FLAGS_vfs_direct_io_max_retries;
+    put_ctx->cb =
+        [this, wrapper = std::move(wrapper)](
+            const blockaccess::PutObjectAsyncContextSPtr& c) mutable {
+          if (!c->status.ok() && !c->backend_retried &&
+              blockaccess::IsRetriableStorageStatus(c->status) &&
+              c->retry < c->max_retries &&
+              !stopping_.load(std::memory_order_acquire)) {
+            ++c->retry;
+            if (ScheduleDirectPutRetry(c)) {
+              return;
+            }
+          }
+          {
+            auto done = std::move(wrapper);
+            done(c->status);
+          }
+          LeaveDirect();
+        };
+
+    direct_accesser_->AsyncPut(put_ctx->origin_key, put_ctx);
+    return;
+  }
 
   std::vector<blockcache::BufferView> views;
   auto status = BuildBufferViews(req.data, &views);
@@ -257,7 +405,8 @@ void BlockStoreImpl::PutAsync(ContextSPtr ctx, PutReq req,
 void BlockStoreImpl::PrefetchAsync(ContextSPtr ctx, PrefetchReq req,
                                    StatusCallback callback) {
   auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::PrefetchAsync", ctx->GetTraceSpan());
+      "BlockStoreImpl::PrefetchAsync",
+      ctx != nullptr ? ctx->GetTraceSpan() : nullptr);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -271,6 +420,12 @@ void BlockStoreImpl::PrefetchAsync(ContextSPtr ctx, PrefetchReq req,
     cb(s);
   };
 
+  if (direct_passthrough_) {
+    ValidateBlockHandle(req.handle);
+    wrapper(Status::NotSupport("there is no cache tier to prefetch into"));
+    return;
+  }
+
   blockcache::BlockHandle handle = ToCacheHandle(req.handle);
   SubmitWithRetry(wrapper, [this, handle, &wrapper]() {
     return cache_->AsyncPrefetch(handle, wrapper);
@@ -280,7 +435,8 @@ void BlockStoreImpl::PrefetchAsync(ContextSPtr ctx, PrefetchReq req,
 void BlockStoreImpl::DeleteAsync(ContextSPtr ctx, DeleteReq req,
                                  StatusCallback callback) {
   auto span = hub_->GetTraceManager()->StartChildSpan(
-      "BlockStoreImpl::DeleteAsync", ctx->GetTraceSpan());
+      "BlockStoreImpl::DeleteAsync",
+      ctx != nullptr ? ctx->GetTraceSpan() : nullptr);
 
   int64_t start_us = butil::cpuwide_time_us();
 
@@ -294,6 +450,15 @@ void BlockStoreImpl::DeleteAsync(ContextSPtr ctx, DeleteReq req,
     cb(s);
   };
 
+  if (direct_passthrough_) {
+    // BlockStore::DeleteAsync invalidates local/group cache entries only;
+    // backend object deletion is owned by MDS GC. With cache disabled, this
+    // matches TierCache::Delete and completes immediately with OK.
+    ValidateBlockHandle(req.handle);
+    wrapper(Status::OK());
+    return;
+  }
+
   blockcache::BlockHandle handle = ToCacheHandle(req.handle);
   SubmitWithRetry(wrapper, [this, handle, &wrapper]() {
     return cache_->AsyncDelete(handle, wrapper);
@@ -303,6 +468,94 @@ void BlockStoreImpl::DeleteAsync(ContextSPtr ctx, DeleteReq req,
 bool BlockStoreImpl::EnableCache() const {
   return blockcache::FLAGS_cache_store == "disk" ||
          !blockcache::FLAGS_cache_group.empty();
+}
+
+bool BlockStoreImpl::ScheduleDirectPutRetry(
+    blockaccess::PutObjectAsyncContextSPtr ctx) {
+  auto* arg = new DirectPutRetryArg{this, std::move(ctx)};
+  bthread_t tid;
+  if (bthread_start_background(&tid, nullptr,
+                               &BlockStoreImpl::RunDirectPutRetry, arg) != 0) {
+    delete arg;
+    return false;
+  }
+  return true;
+}
+
+void* BlockStoreImpl::RunDirectPutRetry(void* raw) {
+  std::unique_ptr<DirectPutRetryArg> arg(static_cast<DirectPutRetryArg*>(raw));
+  BlockStoreImpl* self = arg->self;
+  auto& ctx = arg->ctx;
+  const uint64_t total_us =
+      blockaccess::ComputeDirectRetryBackoffNs(ctx->retry, /*is_put=*/true) /
+      1000ULL;
+  uint64_t slept_us = 0;
+  while (slept_us < total_us) {
+    if (self->stopping_.load(std::memory_order_acquire)) {
+      ctx->status = Status::Stop("block store shutting down");
+      ctx->max_retries = 0;
+      auto cb = ctx->cb;
+      cb(ctx);
+      return nullptr;
+    }
+    const uint64_t slice_us =
+        std::min<uint64_t>(kDirectRetrySliceUs, total_us - slept_us);
+    bthread_usleep(slice_us);
+    slept_us += slice_us;
+  }
+  if (self->stopping_.load(std::memory_order_acquire)) {
+    ctx->status = Status::Stop("block store shutting down");
+    ctx->max_retries = 0;
+    auto cb = ctx->cb;
+    cb(ctx);
+    return nullptr;
+  }
+  self->direct_accesser_->AsyncPut(ctx->origin_key, ctx);
+  return nullptr;
+}
+
+bool BlockStoreImpl::ScheduleDirectGetRetry(
+    blockaccess::GetObjectAsyncContextSPtr ctx) {
+  auto* arg = new DirectGetRetryArg{this, std::move(ctx)};
+  bthread_t tid;
+  if (bthread_start_background(&tid, nullptr,
+                               &BlockStoreImpl::RunDirectGetRetry, arg) != 0) {
+    delete arg;
+    return false;
+  }
+  return true;
+}
+
+void* BlockStoreImpl::RunDirectGetRetry(void* raw) {
+  std::unique_ptr<DirectGetRetryArg> arg(static_cast<DirectGetRetryArg*>(raw));
+  BlockStoreImpl* self = arg->self;
+  auto& ctx = arg->ctx;
+  const uint64_t total_us =
+      blockaccess::ComputeDirectRetryBackoffNs(ctx->retry, /*is_put=*/false) /
+      1000ULL;
+  uint64_t slept_us = 0;
+  while (slept_us < total_us) {
+    if (self->stopping_.load(std::memory_order_acquire)) {
+      ctx->status = Status::Stop("block store shutting down");
+      ctx->max_retries = 0;
+      auto cb = ctx->cb;
+      cb(ctx);
+      return nullptr;
+    }
+    const uint64_t slice_us =
+        std::min<uint64_t>(kDirectRetrySliceUs, total_us - slept_us);
+    bthread_usleep(slice_us);
+    slept_us += slice_us;
+  }
+  if (self->stopping_.load(std::memory_order_acquire)) {
+    ctx->status = Status::Stop("block store shutting down");
+    ctx->max_retries = 0;
+    auto cb = ctx->cb;
+    cb(ctx);
+    return nullptr;
+  }
+  self->direct_accesser_->AsyncGet(ctx->origin_key, ctx);
+  return nullptr;
 }
 
 template <typename TrySubmit>
@@ -327,6 +580,15 @@ void BlockStoreImpl::SubmitWithRetry(const blockcache::AsyncCallback& callback,
   }
 
   pending_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void BlockStoreImpl::ValidateBlockHandle(const BlockHandle& in) {
+  in.Visit([&](const auto& key) {
+    if constexpr (!std::is_same_v<std::decay_t<decltype(key)>, BlockKey>) {
+      CHECK(false) << "tensor block is not supported by blockstore: "
+                   << key.Filename();
+    }
+  });
 }
 
 blockcache::BlockHandle BlockStoreImpl::ToCacheHandle(const BlockHandle& in) {
@@ -369,6 +631,36 @@ Status BlockStoreImpl::BuildBufferViews(
     views->emplace_back(base, static_cast<uint32_t>(len));
   }
 
+  return Status::OK();
+}
+
+Status BlockStoreImpl::BuildPayloadSegments(
+    const IOBuffer& data, std::vector<blockaccess::PayloadSegment>* segments) {
+  segments->clear();
+  for (const auto& iov : data.Fetch()) {
+    const char* base = static_cast<const char*>(iov.iov_base);
+    const size_t len = iov.iov_len;
+    if (len == 0) {
+      continue;
+    }
+
+    if (!segments->empty()) {
+      auto& last = segments->back();
+      if (last.data + last.size == base) {
+        last.size += len;
+        continue;
+      }
+    }
+
+    if (segments->size() == blockcache::kMaxBufferViews) {
+      return Status::InvalidParam("block has too many buffer segments");
+    }
+    segments->push_back({base, len});
+  }
+
+  if (segments->empty()) {
+    return Status::InvalidParam("block payload is empty");
+  }
   return Status::OK();
 }
 

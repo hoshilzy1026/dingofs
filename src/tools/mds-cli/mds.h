@@ -213,6 +213,7 @@ class MDSClient {
     S3Info s3_info;
     RadosInfo rados_info;
     LocalFileInfo local_file_info;
+    DaosInfo daos_info;
     std::string owner = "deng";
     uint32_t trash_days;
     // Create-time only. When true, trash-move debits parent quota immediately.
@@ -354,6 +355,8 @@ class MDSClient {
   void UpdateFsS3Info(const std::string& fs_name, const S3Info& s3_info);
   void UpdateFsRadosInfo(const std::string& fs_name,
                          const RadosInfo& rados_info);
+  void UpdateFsDaosInfo(const std::string& fs_name,
+                        const DaosInfo& daos_info);
   void UpdateFsTrashDays(const std::string& fs_name, uint32_t trash_days);
   void UpdateFsEnableUidGidMap(const std::string& fs_name, bool enable);
   void UpdateFsEnableDirStats(const std::string& fs_name, bool enable);
@@ -425,6 +428,7 @@ class MdsCommandRunner {
 
     S3Info s3_info;
     RadosInfo rados_info;
+    DaosInfo daos_info;
   };
 
   static bool Run(const Options& options, const std::string& mds_addr,

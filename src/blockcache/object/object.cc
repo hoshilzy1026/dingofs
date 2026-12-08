@@ -189,6 +189,13 @@ Future<Status> ObjectStorage::SubmitAsync(uint64_t fs_id,
     completion.Complete(ctx->status);
   };
 
+  blockaccess::BlockAccesser* fast_accesser = nullptr;
+  if (client_->running() && client_->TryGetExisting(fs_id, &fast_accesser) &&
+      fast_accesser->IsNonBlockingAsync()) {
+    submit(fast_accesser, context);
+    co_return co_await completion.promise.GetFuture();
+  }
+
   const Status status = co_await GetGlobalThreadPool()->Submit(
       [this, fs_id, &context, &submit]() -> Status {
         blockaccess::BlockAccesser* accesser = nullptr;
@@ -218,7 +225,9 @@ blockaccess::PutPayload ObjectStorage::PayloadOf(BufferViews block) {
 }
 
 bool ObjectStorage::IsRetriable(const Status& status) {
-  return !status.IsNotFound() && !status.IsNotSupport() && !status.IsAbort();
+  return !status.IsNotFound() && !status.IsNotSupport() && !status.IsAbort() &&
+         !status.IsNoSpace() && !status.IsNoPermission() &&
+         !status.IsNoPermitted() && !status.IsInvalidParam();
 }
 
 uint64_t ObjectStorage::PutBackoffMs(uint32_t tried) {

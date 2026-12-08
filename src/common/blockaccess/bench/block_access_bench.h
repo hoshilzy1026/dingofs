@@ -190,6 +190,11 @@ struct BenchOptions {
   uint32_t threads{1};
   uint32_t iodepth{1};
   uint32_t block_size{4194304};
+  std::string key_prefix{"block_"};
+  std::string key_suffix;
+  uint64_t range_offset{0};
+  uint32_t range_size{0};
+  uint64_t start_at_epoch_ms{0};
   bool verify{false};
 
   bool run_put{false};
@@ -252,6 +257,8 @@ class BlockAccessBench {
   std::vector<std::vector<char>> test_data_pool_;
   std::vector<std::string> keys_;
   std::vector<BenchResult> results_;
+  double init_time_ms_{0.0};
+  double avg_key_bytes_{0.0};
 
   std::atomic<uint32_t> pending_ops_{0};
   std::mutex mtx_;

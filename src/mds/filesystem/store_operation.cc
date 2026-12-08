@@ -693,6 +693,45 @@ Status UpdateFsOperation::Run(TxnUPtr& txn) {
     if (!rados_info.key().empty()) mut_rados_info->set_key(rados_info.key());
     if (!rados_info.cluster_name().empty()) mut_rados_info->set_cluster_name(rados_info.cluster_name());
     if (!rados_info.pool_name().empty()) mut_rados_info->set_pool_name(rados_info.pool_name());
+  } else if (fs_info_.has_extra() && fs_info_.extra().has_daos_info()) {
+    if (new_fs_info.fs_type() != pb::mds::FsType::DAOS) {
+      return Status(pb::error::EILLEGAL_PARAMTETER, "filesystem type is not DAOS");
+    }
+    const auto& cur = new_fs_info.extra().daos_info();
+    const auto& req = fs_info_.extra().daos_info();
+
+    auto differs_str = [](const std::string& incoming, const std::string& current,
+                          const std::string& alt = "") {
+      return !incoming.empty() && incoming != current && (alt.empty() || incoming != alt);
+    };
+    auto differs_u32 = [](uint32_t incoming, uint32_t current) {
+      return incoming != 0 && incoming != current;
+    };
+
+    const bool cur_excl =
+        cur.has_exclusive_container() ? cur.exclusive_container() : true;
+    const bool excl_changed =
+        req.has_exclusive_container() && req.exclusive_container() != cur_excl;
+
+    if (excl_changed ||
+        differs_str(req.pool(), cur.pool(), cur.pool_uuid()) ||
+        differs_str(req.pool_uuid(), cur.pool_uuid()) ||
+        differs_str(req.container(), cur.container(), cur.container_uuid()) ||
+        differs_str(req.container_uuid(), cur.container_uuid()) ||
+        differs_u32(req.layout_version(), cur.layout_version()) ||
+        differs_str(req.otype(), cur.otype()) ||
+        differs_u32(req.obj_shards(), cur.obj_shards()) ||
+        differs_u32(req.dkey_buckets(), cur.dkey_buckets()) ||
+        differs_str(req.rp_oclass(), cur.rp_oclass()) ||
+        differs_str(req.ec_oclass(), cur.ec_oclass()) ||
+        differs_u32(req.ec_cell_sz(), cur.ec_cell_sz()) ||
+        differs_u32(req.full_stripe_bytes(), cur.full_stripe_bytes())) {
+      return Status(pb::error::EILLEGAL_PARAMTETER,
+                    "DAOS addressing and container layout parameters are immutable after CreateFs");
+    }
+
+    auto* mut_daos = new_fs_info.mutable_extra()->mutable_daos_info();
+    mut_daos->set_sys_name(req.sys_name());
   }
 
   new_fs_info.set_version(new_fs_info.version() + 1);

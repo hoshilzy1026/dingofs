@@ -290,6 +290,51 @@ bool StoreClient::UpdateFsRadosInfo(const std::string& fs_name,
   return true;
 }
 
+bool StoreClient::UpdateFsDaosInfo(const std::string& fs_name,
+                                   const DaosInfo& daos_info) {
+  std::string fs_key = MetaCodec::EncodeFsKey(fs_name);
+
+  auto txn = kv_storage_->NewTxn();
+  std::string value;
+  auto status = txn->Get(fs_key, value);
+  if (!status.ok()) {
+    LOG(ERROR) << fmt::format("get fs meta fail, error: {}.",
+                              status.error_str())
+               << '\n';
+    return false;
+  }
+
+  auto fs_info = MetaCodec::DecodeFsValue(value);
+  if (fs_info.fs_type() != pb::mds::FsType::DAOS) {
+    LOG(ERROR) << fmt::format("fs type({}) is not daos.",
+                              pb::mds::FsType_Name(fs_info.fs_type()))
+               << '\n';
+    return false;
+  }
+
+  const auto& cur = fs_info.extra().daos_info();
+  if ((!daos_info.pool.empty() && daos_info.pool != cur.pool() &&
+       daos_info.pool != cur.pool_uuid()) ||
+      (!daos_info.container.empty() && daos_info.container != cur.container() &&
+       daos_info.container != cur.container_uuid())) {
+    LOG(ERROR) << "DAOS pool/container layout fields are immutable.\n";
+    return false;
+  }
+
+  fs_info.mutable_extra()->mutable_daos_info()->set_sys_name(daos_info.sys_name);
+  fs_info.set_version(fs_info.version() + 1);
+  txn->Put(fs_key, MetaCodec::EncodeFsValue(fs_info));
+
+  status = txn->Commit();
+  if (!status.ok()) {
+    LOG(ERROR) << fmt::format("update fs daos info fail, error: {}.",
+                              status.error_str())
+               << '\n';
+    return false;
+  }
+  return true;
+}
+
 bool StoreCommandRunner::Run(const Options& options,
                              const std::string& coor_addr,
                              const std::string& cmd) {
@@ -302,6 +347,7 @@ bool StoreCommandRunner::Run(const Options& options,
       ::dingofs::Helper::ToLowerCase("DropFsMetaTable"),
       ::dingofs::Helper::ToLowerCase("UpdateFsS3InfoByStore"),
       ::dingofs::Helper::ToLowerCase("UpdateFsRadosInfoByStore"),
+      ::dingofs::Helper::ToLowerCase("UpdateFsDaosInfoByStore"),
       ::dingofs::Helper::ToLowerCase("DeleteMds"),
       "tree",
   };
@@ -409,6 +455,13 @@ bool StoreCommandRunner::Run(const Options& options,
     } else {
       PrintFailure(cmd, "STORE_ERROR",
                    "failed to update filesystem RADOS information");
+    }
+  } else if (cmd == ::dingofs::Helper::ToLowerCase("UpdateFsDaosInfoByStore")) {
+    if (store_client.UpdateFsDaosInfo(options.fs_name, options.daos_info)) {
+      PrintSuccess(cmd, "filesystem DAOS information updated");
+    } else {
+      PrintFailure(cmd, "STORE_ERROR",
+                   "failed to update filesystem DAOS information");
     }
   }
 

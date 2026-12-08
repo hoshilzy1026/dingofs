@@ -22,6 +22,7 @@ add_subdirectory(metasystem)
 
 add_library(test_vfs_impl
   test_vfs_impl.cc
+  test_block_store_direct.cc
   test_client_session_lifecycle.cc
   test_operation_tracker.cc
 )

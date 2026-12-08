@@ -1746,6 +1746,10 @@ Status MDSClient::GetFsQuota(ContextSPtr& ctx, FsStat& fs_stat) {
   fs_stat.max_inodes = quota.max_inodes();
   fs_stat.used_inodes = quota.used_inodes();
 
+  if (response.has_backend_avail_bytes()) {
+    Helper::ApplyBackendAvailToFsStat(response.backend_avail_bytes(), &fs_stat);
+  }
+
   return Status::OK();
 }
 
@@ -1775,6 +1779,10 @@ Status MDSClient::GetDirQuota(ContextSPtr& ctx, Ino ino, FsStat& fs_stat) {
   fs_stat.used_bytes = quota.used_bytes();
   fs_stat.max_inodes = quota.max_inodes();
   fs_stat.used_inodes = quota.used_inodes();
+
+  if (response.has_backend_avail_bytes()) {
+    Helper::ApplyBackendAvailToFsStat(response.backend_avail_bytes(), &fs_stat);
+  }
 
   return Status::OK();
 }

@@ -33,6 +33,8 @@
 #include "bthread/bthread.h"
 #include "bthread/types.h"
 #include "butil/status.h"
+#include "common/blockaccess/daos/daos_accesser.h"
+#include "common/config_mapper.h"
 #include "common/const.h"
 #include "common/helper.h"
 #include "common/logging.h"
@@ -4468,6 +4470,46 @@ static Status ValidateCreateFsParam(const FileSystemSet::CreateFsParam& param) {
     return Status(pb::error::EILLEGAL_PARAMTETER, "chunk size is zero");
   }
 
+  if (param.fs_type == pb::mds::FsType::DAOS) {
+    if (!param.fs_extra.has_daos_info()) {
+      return Status(pb::error::EILLEGAL_PARAMTETER, "daos_info is missing");
+    }
+    const auto& d = param.fs_extra.daos_info();
+    if (d.pool().empty() && d.pool_uuid().empty()) {
+      return Status(pb::error::EILLEGAL_PARAMTETER, "daos pool is empty");
+    }
+    const bool exclusive =
+        d.has_exclusive_container() ? d.exclusive_container() : true;
+    if (!exclusive && d.container().empty() && d.container_uuid().empty()) {
+      return Status(pb::error::EILLEGAL_PARAMTETER,
+                    "daos container must be specified when exclusive_container=false");
+    }
+    blockaccess::DaosOptions check_opts;
+    check_opts.pool = d.pool();
+    check_opts.pool_uuid = d.pool_uuid();
+    check_opts.container = d.container();
+    check_opts.container_uuid = d.container_uuid();
+    check_opts.exclusive_container = exclusive;
+    check_opts.layout_version = d.layout_version();
+    check_opts.otype = d.otype();
+    check_opts.obj_shards = d.obj_shards();
+    check_opts.dkey_buckets = d.dkey_buckets();
+    check_opts.rp_oclass = d.rp_oclass();
+    check_opts.ec_oclass = d.ec_oclass();
+    check_opts.ec_cell_sz = d.ec_cell_sz();
+    check_opts.full_stripe_bytes = d.full_stripe_bytes();
+    check_opts.rd_fac = d.has_rd_fac() ? d.rd_fac() : 1;
+    check_opts.rd_lvl = d.rd_lvl() > 0 ? d.rd_lvl() : 2;
+    check_opts.csum = d.csum();
+    check_opts.csum_chunk_size = d.csum_chunk_size();
+    check_opts.csum_server_verify =
+        d.has_csum_server_verify() ? d.csum_server_verify() : true;
+    std::string err;
+    if (!blockaccess::NormalizeAndValidateDaosLayout(&check_opts, &err)) {
+      return Status(pb::error::EILLEGAL_PARAMTETER, err);
+    }
+  }
+
   return Status::OK();
 }
 
@@ -4478,8 +4520,20 @@ Status FileSystemSet::CreateFs(const CreateFsParam& param, FsInfoEntry& fs_info)
     return status;
   }
 
+  bool daos_provisioned = false;
+  bool daos_created_new_cont = false;
+  blockaccess::DaosOptions daos_opts;
+
   // when create fs fail, clean up
   auto cleanup = [&](uint32_t fs_id, int64_t table_id, const std::string& fs_key, const std::string& quota_key) {
+    if (daos_provisioned) {
+      auto rb_st = blockaccess::RollbackDaosContainerForCreateFs(daos_opts, daos_created_new_cont);
+      if (!rb_st.IsOK()) {
+        LOG(ERROR) << fmt::format("[fsset.{}] rollback daos container fail, status({})", fs_id, rb_st.ToString());
+      }
+      daos_provisioned = false;
+    }
+
     // clean fsmeta table
     if (table_id > 0) {
       auto status = kv_storage_->DropTable(table_id);
@@ -4546,12 +4600,72 @@ Status FileSystemSet::CreateFs(const CreateFsParam& param, FsInfoEntry& fs_info)
     }
   }
 
+  CreateFsParam effective_param = param;
+  if (effective_param.fs_type == pb::mds::FsType::DAOS) {
+    const auto& d = effective_param.fs_extra.daos_info();
+    daos_opts.use_fs_layout = true;
+    daos_opts.fs_id = fs_id;
+    daos_opts.fs_name = effective_param.fs_name;
+    daos_opts.sys = d.sys_name();
+    daos_opts.pool = d.pool();
+    daos_opts.pool_uuid = d.pool_uuid();
+    daos_opts.container = d.container();
+    daos_opts.container_uuid = d.container_uuid();
+    daos_opts.exclusive_container =
+        d.has_exclusive_container() ? d.exclusive_container() : true;
+    daos_opts.layout_version = d.layout_version();
+    daos_opts.otype = d.otype();
+    daos_opts.obj_shards = d.obj_shards();
+    daos_opts.dkey_buckets = d.dkey_buckets();
+    daos_opts.rp_oclass = d.rp_oclass();
+    daos_opts.ec_oclass = d.ec_oclass();
+    daos_opts.ec_cell_sz = d.ec_cell_sz();
+    daos_opts.full_stripe_bytes = d.full_stripe_bytes();
+    daos_opts.rd_fac = d.has_rd_fac() ? d.rd_fac() : 1;
+    daos_opts.rd_lvl = d.rd_lvl() > 0 ? d.rd_lvl() : 2;
+    daos_opts.csum = d.csum();
+    daos_opts.csum_chunk_size = d.csum_chunk_size();
+    daos_opts.csum_server_verify =
+        d.has_csum_server_verify() ? d.csum_server_verify() : true;
+
+    auto daos_st = blockaccess::ProvisionDaosContainerForCreateFs(&daos_opts, &daos_created_new_cont);
+    if (!daos_st.IsOK()) {
+      return Status(pb::error::EBACKEND_STORE,
+                    fmt::format("provision daos container fail, {}", daos_st.ToString()));
+    }
+    daos_provisioned = true;
+
+    auto* mut_d = effective_param.fs_extra.mutable_daos_info();
+    mut_d->set_sys_name(daos_opts.sys);
+    mut_d->set_pool(daos_opts.pool);
+    mut_d->set_pool_uuid(daos_opts.pool_uuid);
+    mut_d->set_container(daos_opts.container);
+    mut_d->set_container_uuid(daos_opts.container_uuid);
+    mut_d->set_exclusive_container(daos_opts.exclusive_container);
+    mut_d->set_layout_version(daos_opts.layout_version);
+    mut_d->set_otype(daos_opts.otype);
+    mut_d->set_obj_shards(daos_opts.obj_shards);
+    mut_d->set_dkey_buckets(daos_opts.dkey_buckets);
+    mut_d->set_rp_oclass(daos_opts.rp_oclass);
+    mut_d->set_ec_oclass(daos_opts.ec_oclass);
+    mut_d->set_ec_cell_sz(daos_opts.ec_cell_sz);
+    mut_d->set_full_stripe_bytes(daos_opts.full_stripe_bytes);
+    mut_d->set_rd_fac(daos_opts.rd_fac);
+    mut_d->set_rd_lvl(daos_opts.rd_lvl);
+    mut_d->set_csum(daos_opts.csum);
+    mut_d->set_csum_chunk_size(daos_opts.csum_chunk_size);
+    mut_d->set_csum_server_verify(daos_opts.csum_server_verify);
+  }
+
   // create dentry/inode table
   int64_t table_id = 0;
-  status = CreateFsMetaTable(fs_id, param.fs_name, table_id);
-  if (!status.ok()) return status;
+  status = CreateFsMetaTable(fs_id, effective_param.fs_name, table_id);
+  if (!status.ok()) {
+    cleanup(fs_id, 0, "", "");
+    return status;
+  }
 
-  fs_info = GenFsInfo(fs_id, param);
+  fs_info = GenFsInfo(fs_id, effective_param);
 
   // create fs
   Trace trace;
@@ -4935,6 +5049,70 @@ Status FileSystemSet::GetSliceRefs(std::vector<SliceRefEntry>& slice_refs) {
 
   slice_refs = std::move(operation.GetResult().slice_refs);
   return Status::OK();
+}
+
+bool FileSystemSet::QueryCachedDaosPoolSpace(const FsInfoEntry& fs_info,
+                                             blockaccess::DaosPoolSpaceInfo* out_space,
+                                             uint64_t* out_logical_avail_bytes) {
+  if (fs_info.fs_type() != pb::mds::FsType::DAOS || !fs_info.extra().has_daos_info()) {
+    return false;
+  }
+  const auto& d = fs_info.extra().daos_info();
+  const std::string pool_id = !d.pool_uuid().empty() ? d.pool_uuid() : d.pool();
+  if (pool_id.empty()) return false;
+
+  struct CacheItem {
+    uint64_t ts_ms{0};
+    blockaccess::DaosPoolSpaceInfo info;
+    bool valid{false};
+  };
+  static std::mutex s_mu;
+  static std::map<std::string, CacheItem> s_cache;
+
+  const std::string cache_key = d.sys_name() + "|" + pool_id;
+  const uint64_t now_ms = utils::TimestampMs();
+  blockaccess::DaosPoolSpaceInfo space;
+  bool hit = false;
+  {
+    std::lock_guard<std::mutex> lock(s_mu);
+    auto it = s_cache.find(cache_key);
+    if (it != s_cache.end() && it->second.valid && now_ms < it->second.ts_ms + 5000ULL) {
+      space = it->second.info;
+      hit = true;
+    }
+  }
+  if (!hit) {
+    auto st = blockaccess::QueryDaosPoolSpace(d.sys_name(), pool_id, &space);
+    if (!st.IsOK()) {
+      LOG_EVERY_N(WARNING, 20) << fmt::format("[fsset.{}] daos_pool_query({}) fail: {}",
+                                              fs_info.fs_id(), pool_id, st.ToString());
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(s_mu);
+    s_cache[cache_key] = CacheItem{.ts_ms = now_ms, .info = space, .valid = true};
+
+    if (space.scm_total_bytes > 0 &&
+        space.scm_free_bytes * 100ULL <= space.scm_total_bytes * 15ULL) {
+      const double used_pct =
+          100.0 * static_cast<double>(space.scm_total_bytes - space.scm_free_bytes) /
+          static_cast<double>(space.scm_total_bytes);
+      LOG(WARNING) << fmt::format(
+          "[fsset.{}] DAOS SCM high-watermark alert on pool({}): used {:.2f}% "
+          "(free={} / total={})",
+          fs_info.fs_id(), pool_id, used_pct, space.scm_free_bytes, space.scm_total_bytes);
+    }
+  }
+
+  if (out_space != nullptr) {
+    *out_space = space;
+  }
+  if (out_logical_avail_bytes != nullptr) {
+    blockaccess::DaosOptions est_opts;
+    FillDaosOptionsFromProto(fs_info.fs_id(), fs_info.fs_name(), d, &est_opts);
+    *out_logical_avail_bytes = blockaccess::EstimateDaosLogicalFreeBytes(
+        space, est_opts, fs_info.block_size());
+  }
+  return true;
 }
 
 bool FileSystemSet::LoadFileSystems() {

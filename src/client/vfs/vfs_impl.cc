@@ -1202,6 +1202,19 @@ Status VFSImpl::GetInfo(std::string* info) {
       root["store_type"] = "LocalFile";
       root["local_path"] = storage.file_info.path;
       break;
+    case StoreType::kDaos:
+      root["store_type"] = "Daos";
+      root["daos_pool"] = storage.daos_info.pool;
+      root["daos_pool_uuid"] = storage.daos_info.pool_uuid;
+      root["daos_container"] = storage.daos_info.container;
+      root["daos_container_uuid"] = storage.daos_info.container_uuid;
+      root["daos_otype"] = storage.daos_info.otype;
+      root["daos_obj_shards"] = storage.daos_info.obj_shards;
+      root["daos_dkey_buckets"] = storage.daos_info.dkey_buckets;
+      root["daos_rp_oclass"] = storage.daos_info.rp_oclass;
+      root["daos_ec_oclass"] = storage.daos_info.ec_oclass;
+      root["daos_full_stripe_bytes"] = storage.daos_info.full_stripe_bytes;
+      break;
     default:
       root["store_type"] = "Unknown";
   }

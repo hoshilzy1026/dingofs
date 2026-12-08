@@ -125,6 +125,37 @@ static std::string RenderStorageInfo(const pb::mds::FsExtra& fs_extra) {
     result += "local file";
     result += "<br>";
     result += fmt::format("path: {}", fs_extra.file_info().path());
+  } else if (fs_extra.has_daos_info()) {
+    const auto& d = fs_extra.daos_info();
+    const bool excl =
+        d.has_exclusive_container() ? d.exclusive_container() : true;
+    result += fmt::format("daos ({})", excl ? "exclusive" : "shared");
+    result += "<br>";
+    result += fmt::format("pool: {} ({})", d.pool(), d.pool_uuid());
+    result += "<br>";
+    result += fmt::format("cont: {} ({})", d.container(), d.container_uuid());
+    result += "<br>";
+    result += fmt::format("layout: {} shards={} buckets={} {}/{} stripe={}B",
+                          d.otype(), d.obj_shards(), d.dkey_buckets(), d.rp_oclass(),
+                          d.ec_oclass().empty() ? "NONE" : d.ec_oclass(), d.full_stripe_bytes());
+    pb::mds::FsInfo tmp_fs;
+    tmp_fs.set_fs_type(pb::mds::FsType::DAOS);
+    tmp_fs.mutable_extra()->mutable_daos_info()->CopyFrom(d);
+    blockaccess::DaosPoolSpaceInfo sp;
+    uint64_t avail = 0;
+    auto fs_set = Server::GetInstance().GetFileSystemSet();
+    if (fs_set != nullptr && fs_set->QueryCachedDaosPoolSpace(tmp_fs, &sp, &avail)) {
+      const double scm_pct = sp.scm_total_bytes > 0
+                                 ? (100.0 * (sp.scm_total_bytes - sp.scm_free_bytes) / sp.scm_total_bytes)
+                                 : 0.0;
+      const double nvme_pct = sp.nvme_total_bytes > 0
+                                  ? (100.0 * (sp.nvme_total_bytes - sp.nvme_free_bytes) / sp.nvme_total_bytes)
+                                  : 0.0;
+      result += "<br>";
+      result += fmt::format("scm_used: {:.1f}% nvme_used: {:.1f}% disabled_tgt: {}/{} rebuild: {}",
+                            scm_pct, nvme_pct, sp.disabled_targets, sp.total_targets,
+                            sp.rebuild_busy ? "IN_PROGRESS" : "IDLE");
+    }
   }
 
   return result;

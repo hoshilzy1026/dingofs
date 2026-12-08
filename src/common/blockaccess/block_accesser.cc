@@ -67,8 +67,8 @@ Status BlockAccesserImpl::Init() {
       container_name_ = options_.rados_options.pool_name;
     } else if (options_.type == AccesserType::kDaos) {
       data_accesser_ = std::make_unique<DaosAccesser>(options_.daos_options);
-      container_name_ = options_.daos_options.pool + "/" +
-                        options_.daos_options.container;
+      container_name_ = options_.daos_options.EffectivePool() + "/" +
+                        options_.daos_options.EffectiveContainer();
     } else if (options_.type == AccesserType::kLocalFile) {
       data_accesser_ =
           std::make_unique<FileAccesser>(options_.file_options.path);

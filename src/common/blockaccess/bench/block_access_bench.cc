@@ -28,9 +28,11 @@
 #include <vector>
 
 // Platform-specific includes for CPU affinity
+#include <cstring>
 #ifdef __linux__
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #endif
 
 // Helper function to set CPU affinity for a thread
@@ -63,6 +65,54 @@ namespace blockaccess {
 using Timer = std::chrono::steady_clock;
 using TimePoint = std::chrono::time_point<Timer>;
 using Duration = std::chrono::duration<double, std::milli>;
+
+struct IoWindowTelemetry {
+  double start_epoch_s{0.0};
+  double end_epoch_s{0.0};
+  double user_s_before{0.0};
+  double sys_s_before{0.0};
+
+  void Begin() {
+    start_epoch_s = std::chrono::duration<double>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+#ifdef __linux__
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+      user_s_before = ru.ru_utime.tv_sec + ru.ru_utime.tv_usec * 1e-6;
+      sys_s_before = ru.ru_stime.tv_sec + ru.ru_stime.tv_usec * 1e-6;
+    }
+#endif
+  }
+
+  void EndAndPrint(const char* op, double io_ms, double init_ms,
+                   double avg_key_bytes) {
+    end_epoch_s = std::chrono::duration<double>(
+                      std::chrono::system_clock::now().time_since_epoch())
+                      .count();
+    double user_s = 0.0;
+    double sys_s = 0.0;
+    long rss_kib = 0;
+#ifdef __linux__
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0) {
+      user_s =
+          (ru.ru_utime.tv_sec + ru.ru_utime.tv_usec * 1e-6) - user_s_before;
+      sys_s =
+          (ru.ru_stime.tv_sec + ru.ru_stime.tv_usec * 1e-6) - sys_s_before;
+      rss_kib = ru.ru_maxrss;
+    }
+#endif
+    std::cout << std::fixed << std::setprecision(6)
+              << "[BENCH_TELEMETRY] op=" << op
+              << " start_epoch=" << start_epoch_s
+              << " end_epoch=" << end_epoch_s << std::setprecision(3)
+              << " io_ms=" << io_ms << " user_s=" << user_s
+              << " sys_s=" << sys_s << " rss_kib=" << rss_kib
+              << " init_ms=" << init_ms << " avg_key_bytes=" << avg_key_bytes
+              << '\n';
+  }
+};
 
 // Branch prediction hints (duplicated here for compilation unit)
 #ifdef __GNUC__
@@ -226,6 +276,7 @@ BlockAccessBench::BlockAccessBench(const BenchOptions& options)
     : options_(options), pending_ops_(0) {}
 
 Status BlockAccessBench::Init() {
+  const auto init_t0 = Timer::now();
   BlockAccessOptions access_options;
   access_options.type = options_.accesser_type;
 
@@ -251,6 +302,7 @@ Status BlockAccessBench::Init() {
       access_options.rados_options.key = options_.rados_key;
       break;
     case AccesserType::kDaos:
+      access_options.daos_options.use_fs_layout = false;
       access_options.daos_options.pool = options_.daos_pool;
       access_options.daos_options.container = options_.daos_container;
       access_options.daos_options.sys = options_.daos_sys;
@@ -286,6 +338,8 @@ Status BlockAccessBench::Init() {
   GenerateTestData();
   PreGenerateKeys();
 
+  init_time_ms_ =
+      std::chrono::duration<double, std::milli>(Timer::now() - init_t0).count();
   return Status::OK();
 }
 
@@ -310,12 +364,16 @@ void BlockAccessBench::GenerateTestData() {
 
 void BlockAccessBench::PreGenerateKeys() {
   keys_.reserve(options_.num_ops);
+  uint64_t total_key_bytes = 0;
   for (uint32_t t = 0; t < options_.threads; ++t) {
     for (uint32_t i = 0; i < options_.num_ops_per_thread; ++i) {
-      keys_.emplace_back("block_" + std::to_string(t) + "_" +
-                         std::to_string(i));
+      keys_.emplace_back(options_.key_prefix + std::to_string(t) + "_" +
+                         std::to_string(i) + options_.key_suffix);
+      total_key_bytes += keys_.back().size();
     }
   }
+  avg_key_bytes_ =
+      keys_.empty() ? 0.0 : static_cast<double>(total_key_bytes) / keys_.size();
 }
 
 Status BlockAccessBench::PrefillDataForGet() {
@@ -389,6 +447,8 @@ void BlockAccessBench::RunPutBench() {
   std::atomic<uint32_t> error_ops{0};
   ProgressTracker progress(total_ops, "PUT", options_.block_size);
 
+  IoWindowTelemetry telem;
+  telem.Begin();
   auto start = Timer::now();
 
   threads.reserve(num_threads);
@@ -437,6 +497,7 @@ void BlockAccessBench::RunPutBench() {
   double avg_latency = combined_histogram.getAverageMicroSec() / 1000.0;
 
   BenchResult result;
+  telem.EndAndPrint("PUT", total_time_ms, init_time_ms_, avg_key_bytes_);
   result.op_name = "PUT";
   result.total_ops = total_ops;
   result.error_ops = error_ops.load();
@@ -464,6 +525,8 @@ void BlockAccessBench::RunAsyncPutBench() {
   std::atomic<uint32_t> error_ops{0};
   ProgressTracker progress(total_ops, "ASYNC_PUT", options_.block_size);
 
+  IoWindowTelemetry telem;
+  telem.Begin();
   auto start = Timer::now();
 
   std::vector<std::thread> threads;
@@ -546,6 +609,7 @@ void BlockAccessBench::RunAsyncPutBench() {
   double avg_latency = combined_histogram.getAverageMicroSec() / 1000.0;
 
   BenchResult result;
+  telem.EndAndPrint("ASYNC_PUT", total_time_ms, init_time_ms_, avg_key_bytes_);
   result.op_name = "ASYNC_PUT";
   result.total_ops = total_ops;
   result.error_ops = error_ops.load();
@@ -578,6 +642,8 @@ void BlockAccessBench::RunGetBench() {
 
   ProgressTracker progress(total_ops, "GET", options_.block_size);
 
+  IoWindowTelemetry telem;
+  telem.Begin();
   auto start = Timer::now();
 
   threads.reserve(num_threads);
@@ -631,6 +697,7 @@ void BlockAccessBench::RunGetBench() {
   double avg_latency = combined_histogram.getAverageMicroSec() / 1000.0;
 
   BenchResult result;
+  telem.EndAndPrint("GET", total_time_ms, init_time_ms_, avg_key_bytes_);
   result.op_name = "GET";
   result.total_ops = total_ops;
   result.error_ops = error_ops.load();
@@ -666,6 +733,8 @@ void BlockAccessBench::RunAsyncGetBench() {
   std::atomic<uint32_t> error_ops{0};
   ProgressTracker progress(total_ops, "ASYNC_GET", options_.block_size);
 
+  IoWindowTelemetry telem;
+  telem.Begin();
   auto start = Timer::now();
 
   std::vector<std::thread> threads;
@@ -800,6 +869,7 @@ void BlockAccessBench::RunAsyncGetBench() {
   double avg_latency = combined_histogram.getAverageMicroSec() / 1000.0;
 
   BenchResult result;
+  telem.EndAndPrint("ASYNC_GET", total_time_ms, init_time_ms_, avg_key_bytes_);
   result.op_name = "ASYNC_GET";
   result.total_ops = total_ops;
   result.error_ops = error_ops.load();
@@ -822,7 +892,10 @@ void BlockAccessBench::RunRangeBench() {
   uint32_t num_ops_per_thread = options_.num_ops_per_thread;
   uint32_t total_ops = options_.num_ops;
 
-  const size_t range_size = options_.block_size;
+  const size_t range_offset = static_cast<size_t>(options_.range_offset);
+  const size_t range_size = options_.range_size > 0
+                                ? static_cast<size_t>(options_.range_size)
+                                : static_cast<size_t>(options_.block_size);
 
   const size_t cache_line_size = 64;
   const size_t aligned_range_size =
@@ -835,11 +908,13 @@ void BlockAccessBench::RunRangeBench() {
 
   ProgressTracker progress(total_ops, "RANGE", range_size);
 
+  IoWindowTelemetry telem;
+  telem.Begin();
   auto start = Timer::now();
 
   threads.reserve(num_threads);
   for (uint32_t t = 0; t < num_threads; ++t) {
-    threads.emplace_back([this, t, num_ops_per_thread, range_size,
+    threads.emplace_back([this, t, num_ops_per_thread, range_offset, range_size,
                           aligned_range_size, &thread_histograms,
                           &range_buffer_pool, &error_ops, &progress]() {
       if (options_.bind_to_cpu) {
@@ -848,16 +923,20 @@ void BlockAccessBench::RunRangeBench() {
 
       auto& histogram = thread_histograms[t];
       char* buffer = &range_buffer_pool[t * aligned_range_size];
-      const char* expected = test_data_pool_[t].data();
+      const bool can_verify =
+          options_.verify && (range_offset + range_size <= options_.block_size);
+      const char* expected =
+          can_verify ? (test_data_pool_[t].data() + range_offset) : nullptr;
 
       for (uint32_t i = 0; i < num_ops_per_thread; ++i) {
         auto key = keys_[(t * num_ops_per_thread) + i];
         auto op_start = Timer::now();
-        auto s = accesser_->Range(key, 0, range_size, buffer);
+        auto s = accesser_->Range(key, static_cast<off_t>(range_offset),
+                                  range_size, buffer);
         auto op_end = Timer::now();
         IF_UNLIKELY(!s.ok()) {
           error_ops.fetch_add(1, std::memory_order_relaxed);
-        } else if (options_.verify &&
+        } else if (can_verify &&
                    std::memcmp(buffer, expected, range_size) != 0) {
           error_ops.fetch_add(1, std::memory_order_relaxed);
         }
@@ -888,6 +967,7 @@ void BlockAccessBench::RunRangeBench() {
   double avg_latency = combined_histogram.getAverageMicroSec() / 1000.0;
 
   BenchResult result;
+  telem.EndAndPrint("RANGE", total_time_ms, init_time_ms_, avg_key_bytes_);
   result.op_name = "RANGE";
   result.total_ops = total_ops;
   result.error_ops = error_ops.load();
@@ -912,6 +992,30 @@ void BlockAccessBench::Run() {
   std::cout << "  Num ops per thread: " << options_.num_ops_per_thread << '\n';
   std::cout << "  Total ops: " << options_.num_ops << '\n';
   std::cout << "  Block size: " << options_.block_size << '\n';
+
+  auto wait_start_barrier = [this]() {
+    if (options_.start_at_epoch_ms == 0) return;
+    auto now_ms = []() -> uint64_t {
+      return static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::system_clock::now().time_since_epoch())
+              .count());
+    };
+    uint64_t cur = now_ms();
+    if (options_.start_at_epoch_ms > cur + 3) {
+      std::this_thread::sleep_for(
+          std::chrono::milliseconds(options_.start_at_epoch_ms - cur - 2));
+    }
+    while (now_ms() < options_.start_at_epoch_ms) {
+#if defined(__x86_64__) || defined(__i386__)
+      __asm__ volatile("pause" ::: "memory");
+#endif
+    }
+  };
+
+  if (options_.run_put || options_.run_async_put) {
+    wait_start_barrier();
+  }
 
   if (options_.run_put) {
     std::cout << "\n--- PUT benchmark ---" << '\n';
@@ -938,6 +1042,11 @@ void BlockAccessBench::Run() {
       std::this_thread::sleep_for(
           std::chrono::seconds(options_.prefill_delay_sec));
     }
+  }
+
+  if ((options_.run_get || options_.run_async_get || options_.run_range) &&
+      !options_.run_put && !options_.run_async_put) {
+    wait_start_barrier();
   }
 
   if (options_.run_get) {

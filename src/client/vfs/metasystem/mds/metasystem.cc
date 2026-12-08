@@ -386,6 +386,13 @@ Status MDSMetaSystem::ToVfsFsInfo(const mds::FsInfoEntry& src,
     dst->storage_info.file_info =
         Helper::ToLocalFileInfo(src.extra().file_info());
 
+  } else if (dst->storage_info.store_type == StoreType::kDaos) {
+    CHECK(src.extra().has_daos_info())
+        << "fs type is Daos, but daos info is not set";
+
+    dst->storage_info.daos_info =
+        Helper::ToDaosInfo(src.extra().daos_info());
+
   } else {
     LOG(ERROR) << fmt::format("[meta.fs] unknown fs type: {}.",
                               pb::mds::FsType_Name(src.fs_type()));
@@ -2122,6 +2129,19 @@ bool MDSMetaSystem::GetDescription(Json::Value& value) {
   fs_info["rados_user_name"] = fs_info_entry.extra().rados_info().user_name();
   fs_info["rados_cluster_name"] =
       fs_info_entry.extra().rados_info().cluster_name();
+  if (fs_info_entry.extra().has_daos_info()) {
+    const auto& d = fs_info_entry.extra().daos_info();
+    fs_info["daos_pool"] = d.pool();
+    fs_info["daos_pool_uuid"] = d.pool_uuid();
+    fs_info["daos_container"] = d.container();
+    fs_info["daos_container_uuid"] = d.container_uuid();
+    fs_info["daos_otype"] = d.otype();
+    fs_info["daos_obj_shards"] = d.obj_shards();
+    fs_info["daos_dkey_buckets"] = d.dkey_buckets();
+    fs_info["daos_rp_oclass"] = d.rp_oclass();
+    fs_info["daos_ec_oclass"] = d.ec_oclass();
+    fs_info["daos_full_stripe_bytes"] = d.full_stripe_bytes();
+  }
 
   value["fs_info"] = fs_info;
 

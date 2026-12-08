@@ -51,6 +51,16 @@ target_link_options(dingofs_c PRIVATE
     "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/librados_version.map"
 )
 
+if(WITH_LIBDAOS AND DINGOFS_DAOS_RUNTIME_LIB_DIRS)
+    target_link_options(dingofs_c PUBLIC "$<BUILD_INTERFACE:-Wl,--disable-new-dtags>")
+    foreach(_dir IN LISTS DINGOFS_DAOS_RUNTIME_LIB_DIRS)
+        target_link_options(dingofs_c PUBLIC
+            "$<BUILD_INTERFACE:-Wl,-rpath-link,${_dir}>"
+            "$<BUILD_INTERFACE:-Wl,-rpath,${_dir}>"
+        )
+    endforeach()
+endif()
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------

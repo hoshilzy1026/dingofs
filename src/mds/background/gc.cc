@@ -28,7 +28,9 @@
 #include "brpc/reloadable_flags.h"
 #include "common/block/block_key.h"
 #include "common/block/block_utils.h"
+#include "common/blockaccess/daos/daos_accesser.h"
 #include "common/blockaccess/prefix_block_accesser.h"
+#include "common/config_mapper.h"
 #include "common/blockaccess/rados/rados_common.h"
 #include "common/blockaccess/s3/s3_common.h"
 #include "common/logging.h"
@@ -795,6 +797,29 @@ void GcProcessor::ScanDelFs(const FsInfoEntry& fs_info) {
     return;
   }
 
+  // DAOS short-circuit: skip O(N_inodes) full-table scan and either destroy
+  // the dedicated container in O(1) or punch the 2*N per-FS OIDs -> delete
+  // dingofs.fs.<fs_id>.layout in shared container mode.
+  if (fs_info.fs_type() == pb::mds::FsType::DAOS) {
+    block_accessers_.erase(fs_id);
+    blockaccess::DaosOptions daos_opts;
+    FillDaosOptionsFromProto(fs_id, fs_info.fs_name(), fs_info.extra().daos_info(), &daos_opts);
+    auto daos_st = blockaccess::RecycleDaosFsData(daos_opts);
+    if (!daos_st.IsOK()) {
+      LOG(ERROR) << fmt::format("[gc.delfs.{}] recycle daos fs data fail, status({}).", fs_id, daos_st.ToString());
+      return;
+    }
+
+    auto status = file_system_set_->DestroyFsResource(fs_id);
+    LOG(INFO) << fmt::format("[gc.delfs.{}] daos clean fs resource, status({}).", fs_id, status.error_str());
+    if (!status.ok()) return;
+
+    status = CleanFsInfo(fs_info);
+    LOG(INFO) << fmt::format("[gc.delfs.{}] daos clean fs info, status({}).", fs_id, status.error_str());
+    if (status.ok() && task_memo_ != nullptr) task_memo_->Clear(prefix);
+    return;
+  }
+
   std::string start_key =
       recycle_progress.last_ino() == 0 ? "" : MetaCodec::EncodeInodeKey(fs_id, recycle_progress.last_ino());
   ScanFsMetaTableOperation operation(
@@ -938,6 +963,14 @@ blockaccess::BlockAccesserSPtr GcProcessor::GetOrCreateDataAccesser(const FsInfo
 
     options.type = blockaccess::AccesserType::kLocalFile;
     options.file_options.path = file_info.path();
+  } else if (fs_info.fs_type() == pb::mds::FsType::DAOS) {
+    if (!fs_info.extra().has_daos_info()) {
+      LOG(ERROR) << fmt::format("[gc] get daos info fail, fs_id({}).", fs_id);
+      return nullptr;
+    }
+    options.type = blockaccess::AccesserType::kDaos;
+    FillDaosOptionsFromProto(fs_id, fs_info.fs_name(), fs_info.extra().daos_info(), &options.daos_options);
+    options.daos_options.low_power_poll = true;
   }
 
   auto block_accessor = blockaccess::NewSharePrefixBlockAccesser(fs_info.fs_name(), options);

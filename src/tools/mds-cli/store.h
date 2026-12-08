@@ -46,6 +46,7 @@ class StoreClient {
 
   bool UpdateFsS3Info(const std::string& fs_name, const S3Info& s3_info);
   bool UpdateFsRadosInfo(const std::string& fs_name, const RadosInfo& rados_info);
+  bool UpdateFsDaosInfo(const std::string& fs_name, const DaosInfo& daos_info);
 
  private:
   KVStorageSPtr kv_storage_;
@@ -68,6 +69,7 @@ class StoreCommandRunner {
 
     S3Info s3_info;
     RadosInfo rados_info;
+    DaosInfo daos_info;
   };
 
   static bool Run(const Options& options, const std::string& coor_addr, const std::string& cmd);

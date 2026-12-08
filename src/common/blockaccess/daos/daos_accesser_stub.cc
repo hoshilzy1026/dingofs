@@ -21,6 +21,26 @@
 namespace dingofs {
 namespace blockaccess {
 
+Status ProvisionDaosContainerForCreateFs(DaosOptions*,
+                                         bool* created_new_container) {
+  if (created_new_container != nullptr) *created_new_container = false;
+  return Status::NotSupport(
+      "DAOS support is not linked (rebuild with -DWITH_LIBDAOS=ON)");
+}
+
+Status RollbackDaosContainerForCreateFs(const DaosOptions&, bool) {
+  return Status::NotSupport("DAOS support is not linked");
+}
+
+Status RecycleDaosFsData(const DaosOptions&) {
+  return Status::NotSupport("DAOS support is not linked");
+}
+
+Status QueryDaosPoolSpace(const std::string&, const std::string&,
+                          DaosPoolSpaceInfo*) {
+  return Status::NotSupport("DAOS support is not linked");
+}
+
 struct DaosAccesser::Impl {};
 
 DaosAccesser::DaosAccesser(const DaosOptions& options) : options_(options) {}
@@ -73,13 +93,19 @@ void DaosAccesser::AsyncDelete(
   context->cb(context);
 }
 
-Status DaosAccesser::BatchDelete(const std::list<std::string>&) {
+Status DaosAccesser::BatchDelete(const std::list<std::string>& keys) {
+  if (keys.empty()) return Status::OK();
   return Status::NotSupport("DAOS block access is not linked");
 }
 
 void DaosAccesser::AsyncBatchDelete(
-    const std::list<std::string>&,
+    const std::list<std::string>& keys,
     std::shared_ptr<BatchDeleteObjectAsyncContext> context) {
+  if (keys.empty()) {
+    context->status = Status::OK();
+    context->cb(context);
+    return;
+  }
   context->status = Status::NotSupport("DAOS block access is not linked");
   context->cb(context);
 }

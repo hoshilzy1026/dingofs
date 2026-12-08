@@ -282,6 +282,33 @@ Status VFSHubImpl::Start(bool skip_mount) {
       blockaccess_options_.type = blockaccess::AccesserType::kLocalFile;
       blockaccess_options_.file_options = blockaccess::LocalFileOptions{
           .path = fs_info_.storage_info.file_info.path};
+    } else if (fs_info_.storage_info.store_type == StoreType::kDaos) {
+      const auto& d = fs_info_.storage_info.daos_info;
+      blockaccess_options_.type = blockaccess::AccesserType::kDaos;
+      auto& opts = blockaccess_options_.daos_options;
+      opts.use_fs_layout = true;
+      opts.verify_container_layout = true;
+      opts.fs_id = fs_info_.id;
+      opts.fs_name = fs_info_.name;
+      opts.sys = d.sys_name;
+      opts.pool = d.pool;
+      opts.pool_uuid = d.pool_uuid;
+      opts.container = d.container;
+      opts.container_uuid = d.container_uuid;
+      opts.exclusive_container = d.exclusive_container;
+      opts.layout_version = d.layout_version;
+      opts.otype = d.otype;
+      opts.obj_shards = d.obj_shards;
+      opts.dkey_buckets = d.dkey_buckets;
+      opts.rp_oclass = d.rp_oclass;
+      opts.ec_oclass = d.ec_oclass;
+      opts.ec_cell_sz = d.ec_cell_sz;
+      opts.full_stripe_bytes = d.full_stripe_bytes;
+      opts.rd_fac = d.rd_fac;
+      opts.rd_lvl = d.rd_lvl;
+      opts.csum = d.csum;
+      opts.csum_chunk_size = d.csum_chunk_size;
+      opts.csum_server_verify = d.csum_server_verify;
     } else {
       return Status::InvalidParam("unsupported store type");
     }

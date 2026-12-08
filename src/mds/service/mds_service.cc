@@ -2850,6 +2850,16 @@ void MDSServiceImpl::DoGetFsQuota(google::protobuf::RpcController*, const pb::md
   }
 
   response->mutable_quota()->Swap(&quota);
+
+  uint64_t backend_avail = 0;
+  blockaccess::DaosPoolSpaceInfo daos_space;
+  const auto fs_info = file_system->GetFsInfo();
+  if (file_system_set_->QueryCachedDaosPoolSpace(fs_info, &daos_space, &backend_avail)) {
+    const uint64_t used = static_cast<uint64_t>(std::max<int64_t>(0, response->quota().used_bytes()));
+    response->set_backend_avail_bytes(backend_avail);
+    response->set_backend_total_bytes(
+        (backend_avail > UINT64_MAX - used) ? UINT64_MAX : (used + backend_avail));
+  }
 }
 
 void MDSServiceImpl::GetFsQuota(google::protobuf::RpcController* controller, const pb::mds::GetFsQuotaRequest* request,
@@ -2958,6 +2968,18 @@ void MDSServiceImpl::DoGetDirQuota(google::protobuf::RpcController*, const pb::m
   }
 
   response->mutable_quota()->Swap(&quota);
+
+  if (!request->not_use_fs_quota()) {
+    uint64_t backend_avail = 0;
+    blockaccess::DaosPoolSpaceInfo daos_space;
+    const auto fs_info = file_system->GetFsInfo();
+    if (file_system_set_->QueryCachedDaosPoolSpace(fs_info, &daos_space, &backend_avail)) {
+      const uint64_t used = static_cast<uint64_t>(std::max<int64_t>(0, response->quota().used_bytes()));
+      response->set_backend_avail_bytes(backend_avail);
+      response->set_backend_total_bytes(
+          (backend_avail > UINT64_MAX - used) ? UINT64_MAX : (used + backend_avail));
+    }
+  }
 }
 
 void MDSServiceImpl::GetDirQuota(google::protobuf::RpcController* controller,

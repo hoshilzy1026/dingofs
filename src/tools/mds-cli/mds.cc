@@ -120,6 +120,7 @@ CreateFsResponse MDSClient::CreateFs(const std::string& fs_name,
   const auto& s3_info = params.s3_info;
   const auto& rados_info = params.rados_info;
   const auto& local_file_info = params.local_file_info;
+  const auto& daos_info = params.daos_info;
 
   if (!s3_info.endpoint.empty()) {
     if (s3_info.ak.empty() || s3_info.sk.empty() ||
@@ -135,6 +136,12 @@ CreateFsResponse MDSClient::CreateFs(const std::string& fs_name,
       return response;
     }
 
+  } else if (!daos_info.pool.empty()) {
+    if (!daos_info.exclusive_container && daos_info.container.empty()) {
+      LOG(ERROR) << "daos container must be set when exclusive_container=false.\n";
+      return response;
+    }
+
   } else if (!local_file_info.path.empty()) {
     if (local_file_info.path.empty()) {
       LOG(ERROR) << "local file info is empty.\n";
@@ -142,7 +149,7 @@ CreateFsResponse MDSClient::CreateFs(const std::string& fs_name,
     }
 
   } else {
-    LOG(ERROR) << "s3 info and rados info is empty.\n";
+    LOG(ERROR) << "s3/rados/daos/local storage info is empty.\n";
     return response;
   }
 
@@ -194,6 +201,27 @@ CreateFsResponse MDSClient::CreateFs(const std::string& fs_name,
     mut_rados_info->set_key(rados_info.key);
     mut_rados_info->set_pool_name(rados_info.pool_name);
     mut_rados_info->set_cluster_name(rados_info.cluster_name);
+
+  } else if (!daos_info.pool.empty()) {
+    request.set_fs_type(pb::mds::FsType::DAOS);
+    auto* mut_daos = request.mutable_fs_extra()->mutable_daos_info();
+    mut_daos->set_sys_name(daos_info.sys_name);
+    mut_daos->set_pool(daos_info.pool);
+    mut_daos->set_container(daos_info.container);
+    mut_daos->set_exclusive_container(daos_info.exclusive_container);
+    mut_daos->set_layout_version(daos_info.layout_version);
+    mut_daos->set_otype(daos_info.otype);
+    mut_daos->set_obj_shards(daos_info.obj_shards);
+    mut_daos->set_dkey_buckets(daos_info.dkey_buckets);
+    mut_daos->set_rp_oclass(daos_info.rp_oclass);
+    mut_daos->set_ec_oclass(daos_info.ec_oclass);
+    mut_daos->set_ec_cell_sz(daos_info.ec_cell_sz);
+    mut_daos->set_full_stripe_bytes(daos_info.full_stripe_bytes);
+    mut_daos->set_rd_fac(daos_info.rd_fac);
+    mut_daos->set_rd_lvl(daos_info.rd_lvl);
+    mut_daos->set_csum(daos_info.csum);
+    mut_daos->set_csum_chunk_size(daos_info.csum_chunk_size);
+    mut_daos->set_csum_server_verify(daos_info.csum_server_verify);
 
   } else if (!local_file_info.path.empty()) {
     request.set_fs_type(pb::mds::FsType::LOCALFILE);
@@ -1843,6 +1871,33 @@ void MDSClient::UpdateFsRadosInfo(const std::string& fs_name,
   UpdateFs(fs_name, fs_info);
 }
 
+void MDSClient::UpdateFsDaosInfo(const std::string& fs_name,
+                                 const DaosInfo& daos_info) {
+  if (fs_name.empty()) {
+    LOG(ERROR) << "fs_name is empty\n";
+    return;
+  }
+
+  auto fs_response = GetFs(fs_name);
+  pb::mds::FsInfo fs_info;
+  fs_info.CopyFrom(fs_response.fs_info());
+  if (fs_info.fs_id() == 0) {
+    LOG(ERROR) << "not found fs: " << fs_name << "\n";
+    return;
+  }
+  if (fs_info.fs_type() != pb::mds::FsType::DAOS) {
+    LOG(ERROR) << "fs type is not DAOS, fs_type: " << fs_info.fs_type() << "\n";
+    return;
+  }
+
+  auto* mut_daos = fs_info.mutable_extra()->mutable_daos_info();
+  mut_daos->set_sys_name(daos_info.sys_name);
+  if (!daos_info.pool.empty()) mut_daos->set_pool(daos_info.pool);
+  if (!daos_info.container.empty()) mut_daos->set_container(daos_info.container);
+
+  UpdateFs(fs_name, fs_info);
+}
+
 void MDSClient::UpdateFsTrashDays(const std::string& fs_name,
                                   uint32_t trash_days) {
   if (fs_name.empty()) {
@@ -2429,6 +2484,7 @@ bool MdsCommandRunner::Run(const Options& options, const std::string& mds_addr,
       "updatefs",
       "updatefss3info",
       "updatefsradosinfo",
+      "updatefsdaosinfo",
       "getfs",
       "listfs",
       "mkdir",
@@ -2498,6 +2554,7 @@ bool MdsCommandRunner::Run(const Options& options, const std::string& mds_addr,
     params.block_size = options.block_size;
     params.s3_info = options.s3_info;
     params.rados_info = options.rados_info;
+    params.daos_info = options.daos_info;
     params.local_file_info.path = options.storage_path;
     params.fs_id = options.fs_id;
     params.expect_mds_num = options.num;
@@ -2520,6 +2577,9 @@ bool MdsCommandRunner::Run(const Options& options, const std::string& mds_addr,
 
   } else if (cmd == ::dingofs::Helper::ToLowerCase("UpdateFsRadosInfo")) {
     mds_client.UpdateFsRadosInfo(options.fs_name, options.rados_info);
+
+  } else if (cmd == ::dingofs::Helper::ToLowerCase("UpdateFsDaosInfo")) {
+    mds_client.UpdateFsDaosInfo(options.fs_name, options.daos_info);
 
   } else if (cmd == ::dingofs::Helper::ToLowerCase("UpdateFsTrashDays")) {
     mds_client.UpdateFsTrashDays(options.fs_name, options.trash_days);
