@@ -16,6 +16,7 @@ set(DINGOFS_SN_SRCS
   mock_daos_transport.cc
   sn_runtime.cc
   memory_async_meta.cc
+  chunk_engine.cc
 )
 
 if(WITH_LIBDAOS)

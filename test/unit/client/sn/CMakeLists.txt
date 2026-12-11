@@ -16,6 +16,7 @@ add_executable(test_client_sn
   test_daos_route_golden.cc
   test_runtime_and_transport.cc
   test_memory_async_meta.cc
+  test_chunk_engine.cc
 )
 target_compile_features(test_client_sn PRIVATE cxx_std_20)
 
