@@ -95,8 +95,15 @@ struct PendingSlice {
   bool deferred{false};
   State state{State::kBuffering};
   std::vector<uint8_t> data;
+  const uint8_t* external_data{nullptr};
   uint32_t pending_blocks{0};
   int upload_rc{0};
+  bool single_block_uploaded{false};
+  bool has_direct_cb{false};
+  uint64_t direct_g_end{0};
+  std::function<void(int)> direct_cb;
+  ChunkEngine::RawStatusCb raw_direct_cb{nullptr};
+  void* raw_direct_ctx{nullptr};
   std::vector<uint32_t> uploaded_block_idxs;
   std::vector<std::function<void(int)>> sync_waiters;
 };
@@ -168,6 +175,33 @@ struct ChunkEngine::Impl {
     std::deque<std::function<void()>> meta_op_queue;
   };
 
+  struct UploadCtx {
+    Impl* impl{nullptr};
+    unsigned shard_id{0};
+    Ino ino{0};
+    ChunkIdx idx{0};
+    SeqNo seq{0};
+    uint32_t block_idx{0};
+    bool pooled{false};
+    UploadCtx* next_free{nullptr};
+  };
+
+  struct FastReadCtx {
+    Impl* impl{nullptr};
+    unsigned shard_id{0};
+    Ino ino{0};
+    ChunkIdx idx{0};
+    uint32_t chunk_off{0};
+    uint32_t valid_len{0};
+    uint8_t* dst{nullptr};
+    int attempt{0};
+    ReadCb cb;
+    ChunkEngine::RawReadCb raw_cb{nullptr};
+    void* raw_ctx{nullptr};
+    bool pooled{false};
+    FastReadCtx* next_free{nullptr};
+  };
+
   struct ShardState {
     unsigned shard_id{0};
     SliceId next_slice_id{0};
@@ -179,6 +213,69 @@ struct ChunkEngine::Impl {
     std::unordered_map<ChunkKey, ChunkState, ChunkKeyHash> chunks;
     std::unordered_set<Ino> exclusive_inos;
     std::unordered_map<Ino, std::deque<std::function<void()>>> exclusive_waits;
+
+    std::vector<UploadCtx> upload_pool;
+    UploadCtx* upload_free{nullptr};
+    std::vector<FastReadCtx> fast_read_pool;
+    FastReadCtx* fast_read_free{nullptr};
+
+    void InitPools(size_t n = 256) {
+      upload_pool.resize(n);
+      upload_free = nullptr;
+      for (size_t i = n; i > 0; --i) {
+        upload_pool[i - 1].pooled = true;
+        upload_pool[i - 1].next_free = upload_free;
+        upload_free = &upload_pool[i - 1];
+      }
+      fast_read_pool.resize(n);
+      fast_read_free = nullptr;
+      for (size_t i = n; i > 0; --i) {
+        fast_read_pool[i - 1].pooled = true;
+        fast_read_pool[i - 1].next_free = fast_read_free;
+        fast_read_free = &fast_read_pool[i - 1];
+      }
+    }
+
+    UploadCtx* AcquireUploadCtx() {
+      if (upload_free != nullptr) {
+        UploadCtx* c = upload_free;
+        upload_free = c->next_free;
+        c->next_free = nullptr;
+        return c;
+      }
+      return new UploadCtx{};
+    }
+
+    void ReleaseUploadCtx(UploadCtx* c) {
+      if (c->pooled) {
+        c->next_free = upload_free;
+        upload_free = c;
+      } else {
+        delete c;
+      }
+    }
+
+    FastReadCtx* AcquireFastReadCtx() {
+      if (fast_read_free != nullptr) {
+        FastReadCtx* c = fast_read_free;
+        fast_read_free = c->next_free;
+        c->next_free = nullptr;
+        return c;
+      }
+      return new FastReadCtx{};
+    }
+
+    void ReleaseFastReadCtx(FastReadCtx* c) {
+      c->cb = nullptr;
+      c->raw_cb = nullptr;
+      c->raw_ctx = nullptr;
+      if (c->pooled) {
+        c->next_free = fast_read_free;
+        fast_read_free = c;
+      } else {
+        delete c;
+      }
+    }
   };
 
   Impl(Config c, SnRuntime* rt, IAsyncMeta* m)
@@ -199,7 +296,8 @@ struct ChunkEngine::Impl {
     return static_cast<unsigned>(HashInoChunk(ino, idx) % shards.size());
   }
 
-  void PostToShard(unsigned shard_id, std::function<void()> fn) {
+  template <typename Fn>
+  void PostToShard(unsigned shard_id, Fn&& fn) {
     if (stopping.load(std::memory_order_acquire)) {
       return;
     }
@@ -207,13 +305,14 @@ struct ChunkEngine::Impl {
       fn();
       return;
     }
-    auto* task = new InboxTask(std::move(fn));
+    auto* task = new InboxTask(std::forward<Fn>(fn));
     if (!runtime->PostWork(shard_id, task)) {
       delete task;
     }
   }
 
-  void BounceToShard(unsigned shard_id, std::function<void()> fn) {
+  template <typename Fn>
+  void BounceToShard(unsigned shard_id, Fn&& fn) {
     if (stopping.load(std::memory_order_acquire)) {
       return;
     }
@@ -221,7 +320,7 @@ struct ChunkEngine::Impl {
       fn();
       return;
     }
-    auto* task = new InboxTask(std::move(fn));
+    auto* task = new InboxTask(std::forward<Fn>(fn));
     if (!runtime->PostWork(shard_id, task)) {
       delete task;
     }
@@ -289,18 +388,28 @@ struct ChunkEngine::Impl {
   void CheckFlushWaiters(ShardState& ss, ChunkState& cs, int err_rc = 0);
   void EnsureViewLoaded(ShardState& ss, ChunkState& cs,
                         std::function<void(int)> cb);
+  template <typename Fn>
   void PostMarkDirty(Ino ino, ChunkIdx idx, SeqNo seq, uint64_t write_end,
-                     std::function<void()> on_enqueued);
+                     Fn&& on_enqueued);
+  void ReadFromLoadedView(ShardState& ss, ChunkState& cs, Ino ino, ChunkIdx idx,
+                          uint32_t chunk_off, uint32_t valid_len, uint8_t* dst,
+                          int attempt, ReadCb cb);
+  static void FastReadDone(void* raw, int rc, uint32_t bytes);
   void PostClearDirty(Ino ino, ChunkIdx idx, SeqNo flushed_seq,
                       uint64_t confirmed_len);
   void WakeFlushDrainWaiters(ShardState& ss, InodeState& ist);
 
   void ExecuteWriteOnShard(unsigned shard_id, Ino ino, ChunkIdx idx,
                            uint32_t chunk_off, const uint8_t* data,
-                           uint32_t len, WriteFlags flags, StatusCb cb);
+                           uint32_t len, WriteFlags flags, StatusCb cb,
+                           RawStatusCb raw_cb = nullptr,
+                           void* raw_ctx = nullptr);
   void ExecuteReadOnShard(unsigned shard_id, Ino ino, ChunkIdx idx,
                           uint32_t chunk_off, uint32_t read_len, uint8_t* dst,
                           int attempt, ReadCb cb);
+  void ExecuteReadOnShardRaw(unsigned shard_id, Ino ino, ChunkIdx idx,
+                             uint32_t chunk_off, uint32_t read_len,
+                             uint8_t* dst, RawReadCb raw_cb, void* raw_ctx);
   void ExecuteFsyncOnShard(unsigned ino_shard, Ino ino, uint64_t* seen_err_seq,
                            StatusCb cb);
   void ExecuteTruncateOnShard(unsigned ino_shard, Ino ino, uint64_t new_len,
@@ -331,23 +440,26 @@ void ChunkEngine::Impl::WakeFlushDrainWaiters(ShardState& ss, InodeState& ist) {
   }
 }
 
+template <typename Fn>
 void ChunkEngine::Impl::PostMarkDirty(Ino ino, ChunkIdx idx, SeqNo seq,
-                                      uint64_t write_end,
-                                      std::function<void()> on_enqueued) {
+                                      uint64_t write_end, Fn&& on_enqueued) {
   const unsigned ino_shard = InoCore(ino);
-  auto fn = [this, ino_shard, ino, idx, seq, write_end]() {
+  if (blockcache::IsOnShard(ino_shard)) {
     ShardState& ss = *shards[ino_shard];
     InodeState& ist = GetOrCreateInodeState(ss, ino);
     SeqNo& cur = ist.dirty_chunks[idx];
-    cur = std::max(cur, seq);
-    ist.last_write_length = std::max(ist.last_write_length, write_end);
-  };
-  if (blockcache::IsOnShard(ino_shard)) {
-    fn();
+    if (seq > cur) cur = seq;
+    if (write_end > ist.last_write_length) ist.last_write_length = write_end;
     on_enqueued();
     return;
   }
-  auto* task = new InboxTask(std::move(fn));
+  auto* task = new InboxTask([this, ino_shard, ino, idx, seq, write_end]() {
+    ShardState& ss = *shards[ino_shard];
+    InodeState& ist = GetOrCreateInodeState(ss, ino);
+    SeqNo& cur = ist.dirty_chunks[idx];
+    if (seq > cur) cur = seq;
+    if (write_end > ist.last_write_length) ist.last_write_length = write_end;
+  });
   if (!runtime->PostWork(ino_shard, task)) {
     delete task;
   }
@@ -435,53 +547,84 @@ void ChunkEngine::Impl::StartUploadSlice(ShardState& ss, ChunkState& cs,
   const uint32_t nblocks =
       (ps.len + cfg.block_size - 1U) / cfg.block_size;
   ps.pending_blocks = nblocks;
-  ps.uploaded_block_idxs.reserve(nblocks);
-
-  struct UploadCtx {
-    Impl* impl;
-    unsigned shard_id;
-    Ino ino;
-    ChunkIdx idx;
-    SeqNo seq;
-    uint32_t block_idx;
-  };
+  ps.single_block_uploaded = false;
+  if (nblocks > 1) {
+    ps.uploaded_block_idxs.reserve(nblocks);
+  }
+  const uint8_t* src_base =
+      ps.external_data != nullptr ? ps.external_data : ps.data.data();
 
   for (uint32_t b = 0; b < nblocks; ++b) {
     const uint32_t off = b * cfg.block_size;
     const uint32_t blen = std::min(cfg.block_size, ps.len - off);
     const auto route =
         blockaccess::RouteDaosBlock(ps.slice_id, b, blen, cfg.daos_opts);
-    auto* uctx =
-        new UploadCtx{this, ss.shard_id, cs.ino, cs.idx, ps.write_seq, b};
+    UploadCtx* uctx = ss.AcquireUploadCtx();
+    uctx->impl = this;
+    uctx->shard_id = ss.shard_id;
+    uctx->ino = cs.ino;
+    uctx->idx = cs.idx;
+    uctx->seq = ps.write_seq;
+    uctx->block_idx = b;
     int s_rc = runtime->Transport()->SubmitPut(
-        ss.shard_id, route, ps.data.data() + off, blen,
+        ss.shard_id, route, src_base + off, blen,
         [](void* raw, int rc, uint32_t) {
-          std::unique_ptr<UploadCtx> uc(static_cast<UploadCtx*>(raw));
+          auto* uc = static_cast<UploadCtx*>(raw);
           Impl* self = uc->impl;
-          ShardState& shard = *self->shards[uc->shard_id];
-          auto cit = shard.chunks.find(ChunkKey{uc->ino, uc->idx});
+          const unsigned sid = uc->shard_id;
+          const Ino ino = uc->ino;
+          const ChunkIdx idx = uc->idx;
+          const SeqNo seq = uc->seq;
+          const uint32_t block_idx = uc->block_idx;
+          ShardState& shard = *self->shards[sid];
+          shard.ReleaseUploadCtx(uc);
+
+          auto cit = shard.chunks.find(ChunkKey{ino, idx});
           if (cit == shard.chunks.end()) {
             return;
           }
           ChunkState& chunk = cit->second;
           for (auto it = chunk.commit_q.begin(); it != chunk.commit_q.end();
                ++it) {
-            if (it->write_seq != uc->seq) continue;
+            if (it->write_seq != seq) continue;
             if (rc != 0 && it->upload_rc == 0) {
               it->upload_rc = rc;
             } else if (rc == 0) {
-              it->uploaded_block_idxs.push_back(uc->block_idx);
+              if (it->size <= self->cfg.block_size) {
+                it->single_block_uploaded = true;
+              } else {
+                it->uploaded_block_idxs.push_back(block_idx);
+              }
             }
             if (--it->pending_blocks == 0) {
+              it->external_data = nullptr;
               if (it->upload_rc != 0) {
                 const int err = it->upload_rc;
                 it->state = PendingSlice::State::kFailed;
                 chunk.pub->RecordWbErr(err);
-                self->SubmitPunchBlocks(uc->shard_id, it->slice_id, it->size,
-                                        &it->uploaded_block_idxs);
+                if (it->single_block_uploaded) {
+                  std::vector<uint32_t> one{0};
+                  self->SubmitPunchBlocks(sid, it->slice_id, it->size, &one);
+                } else {
+                  self->SubmitPunchBlocks(sid, it->slice_id, it->size,
+                                          &it->uploaded_block_idxs);
+                }
                 auto sw = std::move(it->sync_waiters);
                 it->sync_waiters.clear();
                 for (auto& cb : sw) cb(err);
+                if (it->has_direct_cb) {
+                  auto dcb = std::move(it->direct_cb);
+                  auto rdcb = it->raw_direct_cb;
+                  void* rctx = it->raw_direct_ctx;
+                  it->has_direct_cb = false;
+                  it->raw_direct_cb = nullptr;
+                  it->raw_direct_ctx = nullptr;
+                  if (rdcb != nullptr) {
+                    rdcb(rctx, err);
+                  } else if (dcb) {
+                    dcb(err);
+                  }
+                }
                 chunk.commit_q.erase(it);
                 while (!chunk.backpressure_wait_q.empty() &&
                        chunk.commit_q.size() <
@@ -503,6 +646,24 @@ void ChunkEngine::Impl::StartUploadSlice(ShardState& ss, ChunkState& cs,
               auto sw = std::move(it->sync_waiters);
               it->sync_waiters.clear();
               for (auto& cb : sw) cb(0);
+              if (it->has_direct_cb) {
+                auto dcb = std::move(it->direct_cb);
+                auto rdcb = it->raw_direct_cb;
+                void* rctx = it->raw_direct_ctx;
+                const uint64_t g_end = it->direct_g_end;
+                it->has_direct_cb = false;
+                it->raw_direct_cb = nullptr;
+                it->raw_direct_ctx = nullptr;
+                if (rdcb != nullptr) {
+                  self->PostMarkDirty(ino, idx, seq, g_end,
+                                      [rdcb, rctx]() { rdcb(rctx, 0); });
+                } else if (dcb) {
+                  self->PostMarkDirty(ino, idx, seq, g_end,
+                                      [dcb = std::move(dcb)]() mutable {
+                                        dcb(0);
+                                      });
+                }
+              }
               self->PumpCommitQueue(shard, chunk);
               self->CheckFenceWaiters(shard, chunk);
               self->CheckFlushWaiters(shard, chunk);
@@ -512,19 +673,38 @@ void ChunkEngine::Impl::StartUploadSlice(ShardState& ss, ChunkState& cs,
         },
         uctx);
     if (s_rc != 0) {
-      delete uctx;
+      ss.ReleaseUploadCtx(uctx);
       if (ps.upload_rc == 0) {
         ps.upload_rc = s_rc;
       }
       ps.pending_blocks -= (nblocks - b);
       if (ps.pending_blocks == 0) {
+        ps.external_data = nullptr;
         ps.state = PendingSlice::State::kFailed;
         cs.pub->RecordWbErr(ps.upload_rc);
-        SubmitPunchBlocks(ss.shard_id, ps.slice_id, ps.size,
-                          &ps.uploaded_block_idxs);
+        if (ps.single_block_uploaded) {
+          std::vector<uint32_t> one{0};
+          SubmitPunchBlocks(ss.shard_id, ps.slice_id, ps.size, &one);
+        } else {
+          SubmitPunchBlocks(ss.shard_id, ps.slice_id, ps.size,
+                            &ps.uploaded_block_idxs);
+        }
         auto sw = std::move(ps.sync_waiters);
         ps.sync_waiters.clear();
         for (auto& cb : sw) cb(ps.upload_rc);
+        if (ps.has_direct_cb) {
+          auto dcb = std::move(ps.direct_cb);
+          auto rdcb = ps.raw_direct_cb;
+          void* rctx = ps.raw_direct_ctx;
+          ps.has_direct_cb = false;
+          ps.raw_direct_cb = nullptr;
+          ps.raw_direct_ctx = nullptr;
+          if (rdcb != nullptr) {
+            rdcb(rctx, ps.upload_rc);
+          } else if (dcb) {
+            dcb(ps.upload_rc);
+          }
+        }
         const SeqNo failed_seq = ps.write_seq;
         for (auto it = cs.commit_q.begin(); it != cs.commit_q.end(); ++it) {
           if (it->write_seq == failed_seq) {
@@ -956,12 +1136,20 @@ void ChunkEngine::Impl::EnsureViewLoaded(ShardState& ss, ChunkState& cs,
 void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
                                             ChunkIdx idx, uint32_t chunk_off,
                                             const uint8_t* data, uint32_t len,
-                                            WriteFlags flags, StatusCb cb) {
+                                            WriteFlags flags, StatusCb cb,
+                                            RawStatusCb raw_cb, void* raw_ctx) {
+  auto materialize_cb = [&]() -> StatusCb {
+    if (cb) return std::move(cb);
+    return [raw_cb, raw_ctx](int rc) {
+      if (raw_cb != nullptr) raw_cb(raw_ctx, rc);
+    };
+  };
+
   ShardState& ss = *shards[shard_id];
   if (ss.exclusive_inos.count(ino) != 0) {
     ss.exclusive_waits[ino].push_back(
         [this, shard_id, ino, idx, chunk_off, data, len, flags,
-         cb = std::move(cb)]() mutable {
+         cb = materialize_cb()]() mutable {
           ExecuteWriteOnShard(shard_id, ino, idx, chunk_off, data, len, flags,
                               std::move(cb));
         });
@@ -973,7 +1161,7 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
   const auto snap = cs.pub->ReadSnapshot();
   if (snap.exclusive_barrier) {
     cs.exclusive_wait_q.push_back([this, shard_id, ino, idx, chunk_off, data,
-                                   len, flags, cb = std::move(cb)]() mutable {
+                                   len, flags, cb = materialize_cb()]() mutable {
       ExecuteWriteOnShard(shard_id, ino, idx, chunk_off, data, len, flags,
                           std::move(cb));
     });
@@ -983,7 +1171,7 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
   if (cs.commit_q.size() >= cfg.max_inflight_writes_per_chunk) {
     cs.backpressure_wait_q.push_back(
         [this, shard_id, ino, idx, chunk_off, data, len, flags,
-         cb = std::move(cb)]() mutable {
+         cb = materialize_cb()]() mutable {
           ExecuteWriteOnShard(shard_id, ino, idx, chunk_off, data, len, flags,
                               std::move(cb));
         });
@@ -1004,7 +1192,7 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
       if (cur_snap.exclusive_barrier) {
         cs.exclusive_wait_q.push_back(
             [this, shard_id, ino, idx, chunk_off, data, len, flags,
-             cb = std::move(cb)]() mutable {
+             cb = materialize_cb()]() mutable {
               ExecuteWriteOnShard(shard_id, ino, idx, chunk_off, data, len,
                                   flags, std::move(cb));
             });
@@ -1055,7 +1243,11 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
     ps.deferred = deferred;
     ps.state = PendingSlice::State::kBuffering;
     if (len > 0 && data != nullptr) {
-      ps.data.assign(data, data + len);
+      if (is_fast) {
+        ps.external_data = data;
+      } else {
+        ps.data.assign(data, data + len);
+      }
     }
     cs.commit_q.push_back(std::move(ps));
   }
@@ -1066,13 +1258,18 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
     if (tail_len >= cfg.max_buffered_slice_bytes) {
       EnsureSliceIdAndUpload(ss, cs, tail_seq);
     }
-    PostMarkDirty(ino, idx, seq, g_end, [cb = std::move(cb)]() { cb(0); });
+    if (raw_cb != nullptr) {
+      PostMarkDirty(ino, idx, seq, g_end,
+                    [raw_cb, raw_ctx]() { raw_cb(raw_ctx, 0); });
+    } else {
+      PostMarkDirty(ino, idx, seq, g_end, [cb = std::move(cb)]() { cb(0); });
+    }
     return;
   }
 
   if (flags.o_sync) {
     cs.flush_waiters.emplace_back(
-        seq, [this, ino, g_end, cb = std::move(cb)](int rc) mutable {
+        seq, [this, ino, g_end, cb = materialize_cb()](int rc) mutable {
           if (rc != 0) {
             cb(rc);
             return;
@@ -1106,21 +1303,145 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
         });
     PostMarkDirty(ino, idx, seq, g_end, []() {});
   } else {
-    cs.commit_q.back().sync_waiters.push_back(
-        [this, ino, idx, seq, g_end, cb = std::move(cb)](int rc) mutable {
-          if (rc != 0) {
-            cb(rc);
-            return;
-          }
-          PostMarkDirty(ino, idx, seq, g_end,
-                        [cb = std::move(cb)]() { cb(0); });
-        });
+    PendingSlice& back = cs.commit_q.back();
+    back.has_direct_cb = true;
+    back.direct_g_end = g_end;
+    back.raw_direct_cb = raw_cb;
+    back.raw_direct_ctx = raw_ctx;
+    if (raw_cb == nullptr) {
+      back.direct_cb = std::move(cb);
+    }
   }
 
   EnsureSliceIdAndUpload(ss, cs, seq);
   if (flags.o_sync) {
     PumpCommitQueue(ss, cs);
   }
+}
+
+void ChunkEngine::Impl::FastReadDone(void* raw, int rc, uint32_t) {
+  auto* fctx = static_cast<FastReadCtx*>(raw);
+  Impl* self = fctx->impl;
+  const unsigned sid = fctx->shard_id;
+  const Ino ino = fctx->ino;
+  const ChunkIdx idx = fctx->idx;
+  const uint32_t chunk_off = fctx->chunk_off;
+  const uint32_t valid_len = fctx->valid_len;
+  uint8_t* dst = fctx->dst;
+  const int attempt = fctx->attempt;
+  ReadCb cb = std::move(fctx->cb);
+  ChunkEngine::RawReadCb rcb = fctx->raw_cb;
+  void* rctx = fctx->raw_ctx;
+  self->shards[sid]->ReleaseFastReadCtx(fctx);
+
+  if (rc == kErrBlockMissing) {
+    ShardState& sh = *self->shards[sid];
+    auto c2 = sh.chunks.find(ChunkKey{ino, idx});
+    if (attempt == 0 && c2 != sh.chunks.end()) {
+      c2->second.view_loaded = false;
+      if (!cb && rcb != nullptr) {
+        cb = [rcb, rctx](int e, uint32_t b) { rcb(rctx, e, b); };
+      }
+      self->ExecuteReadOnShard(sid, ino, idx, chunk_off, valid_len, dst, 1,
+                               std::move(cb));
+      return;
+    }
+    if (rcb != nullptr) {
+      rcb(rctx, -EIO, 0);
+    } else if (cb) {
+      cb(-EIO, 0);
+    }
+    return;
+  }
+  if (rc != 0) {
+    if (rcb != nullptr) {
+      rcb(rctx, rc, 0);
+    } else if (cb) {
+      cb(rc, 0);
+    }
+    return;
+  }
+  if (rcb != nullptr) {
+    rcb(rctx, 0, valid_len);
+  } else if (cb) {
+    cb(0, valid_len);
+  }
+}
+
+void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
+                                              ChunkIdx idx, uint32_t chunk_off,
+                                              uint32_t read_len, uint8_t* dst,
+                                              RawReadCb raw_cb, void* raw_ctx) {
+  auto fallback = [&]() {
+    ExecuteReadOnShard(shard_id, ino, idx, chunk_off, read_len, dst, 0,
+                       [raw_cb, raw_ctx](int rc, uint32_t bytes) {
+                         raw_cb(raw_ctx, rc, bytes);
+                       });
+  };
+  ShardState& ss = *shards[shard_id];
+  if (ss.exclusive_inos.count(ino) != 0) {
+    fallback();
+    return;
+  }
+  auto cit = ss.chunks.find(ChunkKey{ino, idx});
+  if (cit == ss.chunks.end()) {
+    fallback();
+    return;
+  }
+  ChunkState& cs = cit->second;
+  const auto snap = cs.pub->ReadSnapshot();
+  if (snap.exclusive_barrier) {
+    fallback();
+    return;
+  }
+  const uint64_t g_start = idx * cfg.chunk_size + chunk_off;
+  if (g_start >= snap.length || read_len == 0) {
+    raw_cb(raw_ctx, 0, 0);
+    return;
+  }
+  const uint32_t valid_len = static_cast<uint32_t>(
+      std::min<uint64_t>(read_len, snap.length - g_start));
+  if (!cs.view_loaded || !cs.commit_q.empty()) {
+    fallback();
+    return;
+  }
+  if (cs.committed_slices.empty()) {
+    std::memset(dst, 0, valid_len);
+    raw_cb(raw_ctx, 0, valid_len);
+    return;
+  }
+  const Slice& last = cs.committed_slices.back();
+  if (!last.is_zero && last.id != 0 && last.pos <= chunk_off &&
+      chunk_off + valid_len <= last.pos + last.len) {
+    const uint32_t slice_off = last.off + (chunk_off - last.pos);
+    const uint32_t b_idx = slice_off / cfg.block_size;
+    const uint32_t in_blk = slice_off % cfg.block_size;
+    const uint32_t b_full =
+        std::min(cfg.block_size, last.size - b_idx * cfg.block_size);
+    if (in_blk == 0 && valid_len == b_full) {
+      FastReadCtx* fctx = ss.AcquireFastReadCtx();
+      fctx->impl = this;
+      fctx->shard_id = shard_id;
+      fctx->ino = ino;
+      fctx->idx = idx;
+      fctx->chunk_off = chunk_off;
+      fctx->valid_len = valid_len;
+      fctx->dst = dst;
+      fctx->attempt = 0;
+      fctx->raw_cb = raw_cb;
+      fctx->raw_ctx = raw_ctx;
+      const auto route = blockaccess::RouteDaosBlock(
+          last.id, b_idx, b_full, cfg.daos_opts);
+      const int grc = runtime->Transport()->SubmitGet(
+          shard_id, route, dst, b_full, FastReadDone, fctx);
+      if (grc != 0) {
+        ss.ReleaseFastReadCtx(fctx);
+        raw_cb(raw_ctx, grc, 0);
+      }
+      return;
+    }
+  }
+  fallback();
 }
 
 void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
@@ -1138,7 +1459,35 @@ void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
     return;
   }
 
-  ChunkState& cs = GetOrCreateChunkState(ss, ino, idx);
+  auto cit = ss.chunks.find(ChunkKey{ino, idx});
+  if (cit == ss.chunks.end()) {
+    auto pub = pubs.Find(ino);
+    if (!pub) {
+      meta->GetAttr(
+          ino, [this, shard_id, ino, idx, chunk_off, read_len, dst, attempt,
+                cb = std::move(cb)](int grc, const Attr& attr) mutable {
+            BounceToShard(shard_id, [this, shard_id, ino, idx, chunk_off,
+                                     read_len, dst, attempt, grc, attr,
+                                     cb = std::move(cb)]() mutable {
+              if (grc != 0) {
+                cb(grc, 0);
+                return;
+              }
+              pubs.GetOrCreate(ino, attr.length, attr.mtime_ns);
+              ExecuteReadOnShard(shard_id, ino, idx, chunk_off, read_len, dst,
+                                 attempt, std::move(cb));
+            });
+          });
+      return;
+    }
+    ChunkState cs_new;
+    cs_new.ino = ino;
+    cs_new.idx = idx;
+    cs_new.pub = std::move(pub);
+    cit = ss.chunks.emplace(ChunkKey{ino, idx}, std::move(cs_new)).first;
+  }
+
+  ChunkState& cs = cit->second;
   const auto snap = cs.pub->ReadSnapshot();
   if (snap.exclusive_barrier) {
     cs.exclusive_wait_q.push_back(
@@ -1157,7 +1506,12 @@ void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
   }
   const uint32_t valid_len = static_cast<uint32_t>(
       std::min<uint64_t>(read_len, snap.length - g_start));
-  std::memset(dst, 0, valid_len);
+
+  if (cs.view_loaded) {
+    ReadFromLoadedView(ss, cs, ino, idx, chunk_off, valid_len, dst, attempt,
+                       std::move(cb));
+    return;
+  }
 
   EnsureViewLoaded(ss, cs, [this, shard_id, ino, idx, chunk_off, valid_len, dst,
                             attempt, cb = std::move(cb)](int vrc) mutable {
@@ -1166,12 +1520,61 @@ void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
       return;
     }
     ShardState& shard = *shards[shard_id];
-    auto cit = shard.chunks.find(ChunkKey{ino, idx});
-    if (cit == shard.chunks.end()) {
+    auto cit2 = shard.chunks.find(ChunkKey{ino, idx});
+    if (cit2 == shard.chunks.end()) {
+      std::memset(dst, 0, valid_len);
       cb(0, valid_len);
       return;
     }
-    ChunkState& chunk = cit->second;
+    ReadFromLoadedView(shard, cit2->second, ino, idx, chunk_off, valid_len, dst,
+                       attempt, std::move(cb));
+  });
+}
+
+void ChunkEngine::Impl::ReadFromLoadedView(ShardState& ss, ChunkState& chunk,
+                                           Ino ino, ChunkIdx idx,
+                                           uint32_t chunk_off,
+                                           uint32_t valid_len, uint8_t* dst,
+                                           int attempt, ReadCb cb) {
+  const unsigned shard_id = ss.shard_id;
+  if (chunk.commit_q.empty()) {
+    if (chunk.committed_slices.empty()) {
+      std::memset(dst, 0, valid_len);
+      cb(0, valid_len);
+      return;
+    }
+    const Slice& last = chunk.committed_slices.back();
+    if (!last.is_zero && last.id != 0 && last.pos <= chunk_off &&
+        chunk_off + valid_len <= last.pos + last.len) {
+      const uint32_t slice_off = last.off + (chunk_off - last.pos);
+      const uint32_t b_idx = slice_off / cfg.block_size;
+      const uint32_t in_blk = slice_off % cfg.block_size;
+      const uint32_t b_full =
+          std::min(cfg.block_size, last.size - b_idx * cfg.block_size);
+      if (in_blk == 0 && valid_len == b_full) {
+        FastReadCtx* fctx = ss.AcquireFastReadCtx();
+        fctx->impl = this;
+        fctx->shard_id = shard_id;
+        fctx->ino = ino;
+        fctx->idx = idx;
+        fctx->chunk_off = chunk_off;
+        fctx->valid_len = valid_len;
+        fctx->dst = dst;
+        fctx->attempt = attempt;
+        fctx->cb = std::move(cb);
+        const auto route = blockaccess::RouteDaosBlock(
+            last.id, b_idx, b_full, cfg.daos_opts);
+        const int grc = runtime->Transport()->SubmitGet(
+            shard_id, route, dst, b_full, FastReadDone, fctx);
+        if (grc != 0) {
+          ReadCb err_cb = std::move(fctx->cb);
+          ss.ReleaseFastReadCtx(fctx);
+          err_cb(grc, 0);
+        }
+        return;
+      }
+    }
+  }
 
     struct CleanLayer {
       enum class Kind : uint8_t { kHoleZero = 0, kLocalBuf = 1, kDaosSlice = 2 };
@@ -1257,6 +1660,12 @@ void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
         CleanLayer cl;
         cl.kind = CleanLayer::Kind::kLocalBuf;
         cl.local_data = ps.data.data();
+        cl.data_off = 0;
+        apply_layer(ps.pos, ps.len, cl);
+      } else if (ps.external_data != nullptr && !ps.is_zero_copy) {
+        CleanLayer cl;
+        cl.kind = CleanLayer::Kind::kLocalBuf;
+        cl.local_data = ps.external_data;
         cl.data_off = 0;
         apply_layer(ps.pos, ps.len, cl);
       } else {
@@ -1408,7 +1817,6 @@ void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
         }
       }
     }
-  });
 }
 
 void ChunkEngine::Impl::ExecuteFsyncOnShard(unsigned ino_shard, Ino ino,
@@ -2213,6 +2621,7 @@ int ChunkEngine::Init() {
   blockcache::RunOnAllAndWait([this](unsigned s) -> blockcache::Future<> {
     auto ss = std::make_unique<Impl::ShardState>();
     ss->shard_id = s;
+    ss->InitPools(256);
     impl_->shards[s] = std::move(ss);
     return blockcache::MakeReadyFuture<>();
   });
@@ -2400,6 +2809,26 @@ void ChunkEngine::WriteAsync(Ino ino, uint64_t off, const void* data,
 
 void ChunkEngine::ReadAsync(Ino ino, uint64_t off, void* buf, uint32_t len,
                             ReadCb cb) {
+  if (len == 0) {
+    cb(0, 0);
+    return;
+  }
+  const uint64_t csz = impl_->cfg.chunk_size;
+  const ChunkIdx req_first_c = off / csz;
+  const ChunkIdx req_last_c = (off + len - 1) / csz;
+
+  if (req_first_c == req_last_c) {
+    const uint32_t c_off = static_cast<uint32_t>(off - req_first_c * csz);
+    const unsigned shard = impl_->ChunkCore(ino, req_first_c);
+    impl_->PostToShard(shard, [this, shard, ino, req_first_c, c_off, len,
+                               dst = static_cast<uint8_t*>(buf),
+                               cb = std::move(cb)]() mutable {
+      impl_->ExecuteReadOnShard(shard, ino, req_first_c, c_off, len, dst, 0,
+                                std::move(cb));
+    });
+    return;
+  }
+
   auto pub = impl_->pubs.Find(ino);
   if (!pub) {
     const int orc = Open(ino, nullptr);
@@ -2410,13 +2839,12 @@ void ChunkEngine::ReadAsync(Ino ino, uint64_t off, void* buf, uint32_t len,
     pub = impl_->pubs.Find(ino);
   }
   const auto snap = pub->ReadSnapshot();
-  if (off >= snap.length || len == 0) {
+  if (off >= snap.length) {
     cb(0, 0);
     return;
   }
   const uint32_t to_read =
       static_cast<uint32_t>(std::min<uint64_t>(len, snap.length - off));
-  const uint64_t csz = impl_->cfg.chunk_size;
   const ChunkIdx first_c = off / csz;
   const ChunkIdx last_c = (off + to_read - 1) / csz;
 
@@ -2468,6 +2896,52 @@ void ChunkEngine::ReadAsync(Ino ino, uint64_t off, void* buf, uint32_t len,
           });
     });
   }
+}
+
+void ChunkEngine::WriteAsyncRaw(Ino ino, uint64_t off, const void* data,
+                                uint32_t len, WriteFlags flags, RawStatusCb cb,
+                                void* ctx) {
+  if (len == 0) {
+    cb(ctx, 0);
+    return;
+  }
+  const uint64_t csz = impl_->cfg.chunk_size;
+  const ChunkIdx first_c = off / csz;
+  const ChunkIdx last_c = (off + len - 1) / csz;
+  if (first_c == last_c) {
+    const uint32_t c_off = static_cast<uint32_t>(off - first_c * csz);
+    const unsigned shard = impl_->ChunkCore(ino, first_c);
+    if (blockcache::IsOnShard(shard)) {
+      impl_->ExecuteWriteOnShard(shard, ino, first_c, c_off,
+                                 static_cast<const uint8_t*>(data), len, flags,
+                                 StatusCb{}, cb, ctx);
+      return;
+    }
+  }
+  WriteAsync(ino, off, data, len, flags,
+             [cb, ctx](int rc) { cb(ctx, rc); });
+}
+
+void ChunkEngine::ReadAsyncRaw(Ino ino, uint64_t off, void* buf, uint32_t len,
+                               RawReadCb cb, void* ctx) {
+  if (len == 0) {
+    cb(ctx, 0, 0);
+    return;
+  }
+  const uint64_t csz = impl_->cfg.chunk_size;
+  const ChunkIdx req_first_c = off / csz;
+  const ChunkIdx req_last_c = (off + len - 1) / csz;
+  if (req_first_c == req_last_c) {
+    const uint32_t c_off = static_cast<uint32_t>(off - req_first_c * csz);
+    const unsigned shard = impl_->ChunkCore(ino, req_first_c);
+    if (blockcache::IsOnShard(shard)) {
+      impl_->ExecuteReadOnShardRaw(shard, ino, req_first_c, c_off, len,
+                                   static_cast<uint8_t*>(buf), cb, ctx);
+      return;
+    }
+  }
+  ReadAsync(ino, off, buf, len,
+            [cb, ctx](int rc, uint32_t bytes) { cb(ctx, rc, bytes); });
 }
 
 void ChunkEngine::FsyncAsync(Ino ino, uint64_t* seen_wb_err_seq, StatusCb cb) {

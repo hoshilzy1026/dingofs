@@ -17,6 +17,7 @@
 #ifndef DINGOFS_CLIENT_SN_MEMORY_ASYNC_META_H_
 #define DINGOFS_CLIENT_SN_MEMORY_ASYNC_META_H_
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -26,6 +27,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "client/sn/async_meta.h"
@@ -114,6 +117,7 @@ class MemoryAsyncMeta final : public IAsyncMeta {
   struct ChunkState {
     uint64_t version{1};
     std::vector<Slice> slices;
+    std::unordered_set<SliceId> slice_id_set;
     std::vector<CompactedEntry> compacted_slices;
   };
 
@@ -136,12 +140,28 @@ class MemoryAsyncMeta final : public IAsyncMeta {
   void DispatchOrHold(OpType op, std::function<void(int forced_rc)> run_fn,
                       std::function<void(int rc)> err_cb);
 
+  static constexpr size_t kInodeBuckets = 64;
+  struct alignas(64) InodeBucket {
+    mutable std::mutex mu;
+    std::unordered_map<Ino, InodeState> inodes;
+  };
+
+  InodeBucket& BucketFor(Ino ino) {
+    return buckets_[ino & (kInodeBuckets - 1)];
+  }
+  const InodeBucket& BucketFor(Ino ino) const {
+    return buckets_[ino & (kInodeBuckets - 1)];
+  }
+  int TryReserveQuota(uint64_t add_bytes);
+
   Config cfg_;
+  std::atomic<uint64_t> quota_bytes_;
+  std::atomic<uint64_t> now_ms_{1000};
+  std::atomic<SliceId> next_slice_id_{1};
+  std::atomic<uint64_t> used_bytes_{0};
+  std::atomic<bool> has_faults_{false};
+  std::array<InodeBucket, kInodeBuckets> buckets_;
   mutable std::mutex mu_;
-  uint64_t now_ms_{1000};
-  SliceId next_slice_id_{1};
-  uint64_t used_bytes_{0};
-  std::map<Ino, InodeState> inodes_;
   std::map<OpType, FaultRule> faults_;
 };
 

@@ -36,3 +36,22 @@ endif()
 set_target_properties(test_client_sn PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${TEST_EXECUTABLE_OUTPUT_PATH}
 )
+
+if(WITH_LIBDAOS)
+  add_executable(sn_daos_live_bench
+    sn_daos_live_bench.cc
+  )
+  target_compile_features(sn_daos_live_bench PRIVATE cxx_std_20)
+  target_link_libraries(sn_daos_live_bench
+    PRIVATE
+    dingofs_sn_core
+    glog::glog
+    gflags::gflags
+  )
+  if(USE_TCMALLOC)
+    target_link_libraries(sn_daos_live_bench PRIVATE tcmalloc unwind)
+  endif()
+  set_target_properties(sn_daos_live_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${TEST_EXECUTABLE_OUTPUT_PATH}
+  )
+endif()

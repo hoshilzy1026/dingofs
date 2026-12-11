@@ -142,49 +142,84 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
     if (daos_handle_is_inval(eq_)) {
       return -DER_NO_HDL;
     }
-    auto warm_ohs = [&](const std::vector<daos_handle_t>& ohs) -> int {
-      for (daos_handle_t oh : ohs) {
-        if (daos_handle_is_inval(oh)) continue;
-        daos_event_t ev{};
-        int rc = daos_event_init(&ev, eq_, nullptr);
-        if (rc != 0) return rc;
-        uint64_t dkey_v = 1;
-        uint64_t akey_v = 0;
-        daos_key_t dkey{};
-        daos_key_t akey{};
-        d_iov_set(&dkey, &dkey_v, sizeof(dkey_v));
-        d_iov_set(&akey, &akey_v, sizeof(akey_v));
-        daos_recx_t recx{.rx_idx = 0, .rx_nr = 1};
-        daos_iod_t iod{};
-        iod.iod_name = akey;
-        iod.iod_type = DAOS_IOD_ARRAY;
-        iod.iod_size = DAOS_REC_ANY;
-        iod.iod_nr = 1;
-        iod.iod_recxs = &recx;
-        rc = daos_obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &iod, nullptr,
-                            nullptr, &ev);
-        if (rc != 0) {
-          daos_event_fini(&ev);
-          return rc;
+    constexpr int kBatch = 32;
+    struct WarmSlot {
+      daos_event_t ev{};
+      uint64_t dkey_v{1};
+      uint64_t akey_v{0};
+      daos_key_t dkey{};
+      daos_key_t akey{};
+      daos_recx_t recx{0, 1};
+      daos_iod_t iod{};
+      WarmSlot* next_free{nullptr};
+    };
+    std::vector<WarmSlot> pool(kBatch);
+    WarmSlot* free_head = nullptr;
+    for (int i = kBatch - 1; i >= 0; --i) {
+      pool[i].next_free = free_head;
+      free_head = &pool[i];
+    }
+
+    int inflight = 0;
+    auto drain_one = [&](bool drain_all) -> int {
+      while (inflight > (drain_all ? 0 : kBatch - 1)) {
+        daos_event_t* done[kBatch];
+        int n = daos_eq_poll(eq_, 1, 1000, kBatch, done);
+        if (n < 0) return n;
+        for (int i = 0; i < n; ++i) {
+          auto* ws = reinterpret_cast<WarmSlot*>(done[i]);
+          daos_event_fini(&ws->ev);
+          ws->next_free = free_head;
+          free_head = ws;
+          --inflight;
         }
-        daos_event_t* done = nullptr;
-        for (;;) {
-          int n = daos_eq_poll(eq_, 1, 1000, 1, &done);
-          if (n < 0) {
-            daos_event_fini(&ev);
-            return n;
-          }
-          if (n == 1) {
-            break;
-          }
-        }
-        daos_event_fini(&ev);
       }
       return 0;
     };
+
+    auto warm_ohs = [&](const std::vector<daos_handle_t>& ohs) -> int {
+      for (daos_handle_t oh : ohs) {
+        if (daos_handle_is_inval(oh)) continue;
+        int drc = drain_one(false);
+        if (drc != 0) return drc;
+        WarmSlot* ws = free_head;
+        free_head = ws->next_free;
+        std::memset(&ws->ev, 0, sizeof(ws->ev));
+        int rc = daos_event_init(&ws->ev, eq_, nullptr);
+        if (rc != 0) {
+          ws->next_free = free_head;
+          free_head = ws;
+          return rc;
+        }
+        ws->dkey_v = 1;
+        ws->akey_v = 0;
+        d_iov_set(&ws->dkey, &ws->dkey_v, sizeof(ws->dkey_v));
+        d_iov_set(&ws->akey, &ws->akey_v, sizeof(ws->akey_v));
+        ws->recx.rx_idx = 0;
+        ws->recx.rx_nr = 1;
+        ws->iod.iod_name = ws->akey;
+        ws->iod.iod_type = DAOS_IOD_ARRAY;
+        ws->iod.iod_size = DAOS_REC_ANY;
+        ws->iod.iod_flags = 0;
+        ws->iod.iod_nr = 1;
+        ws->iod.iod_recxs = &ws->recx;
+        rc = daos_obj_fetch(oh, DAOS_TX_NONE, 0, &ws->dkey, 1, &ws->iod,
+                            nullptr, nullptr, &ws->ev);
+        if (rc != 0) {
+          daos_event_fini(&ws->ev);
+          ws->next_free = free_head;
+          free_head = ws;
+          return rc;
+        }
+        ++inflight;
+      }
+      return 0;
+    };
+
     int rc = warm_ohs(owner_->impl_->rp_ohs);
-    if (rc != 0) return rc;
-    return warm_ohs(owner_->impl_->ec_ohs);
+    if (rc == 0) rc = warm_ohs(owner_->impl_->ec_ohs);
+    int drc = drain_one(true);
+    return rc != 0 ? rc : drc;
   }
 
   int SubmitPut(const blockaccess::DaosKeyRoute& route, const void* data,
@@ -287,7 +322,7 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
     }
     constexpr int kBatch = 32;
     daos_event_t* evs[kBatch];
-    int n = daos_eq_poll(eq_, 1, DAOS_EQ_NOWAIT, kBatch, evs);
+    int n = daos_eq_poll(eq_, 0, DAOS_EQ_NOWAIT, kBatch, evs);
     if (n == 0 && mode_ == PollMode::kPowerSave &&
         inflight_.load(std::memory_order_acquire) > 0) {
       // B2: Only use >= 1000 us blocking poll; sub-ms truncates to 0 in Mercury.

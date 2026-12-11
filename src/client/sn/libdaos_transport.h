@@ -35,7 +35,7 @@ class LibdaosTransport final : public IDaosTransport {
  public:
   struct Config {
     blockaccess::DaosOptions options;
-    uint32_t max_inflight_per_shard{256};
+    uint32_t max_inflight_per_shard{512};
   };
 
   explicit LibdaosTransport(Config cfg);

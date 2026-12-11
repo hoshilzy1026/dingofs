@@ -22,9 +22,11 @@
 #include <cassert>
 #include <cstdint>
 #include <limits>
-#include <map>
+#include <array>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 
 #include "blockcache/utils/cpu.h"
 #include "client/sn/types.h"
@@ -265,32 +267,47 @@ struct alignas(64) InodePub {
 // Guarantees UAF-free lifetime of InodePub instances shared across shards.
 class InodePubTable {
  public:
+  static constexpr size_t kBuckets = 64;
+
   std::shared_ptr<InodePub> GetOrCreate(Ino ino, uint64_t initial_len = 0,
                                         uint64_t mtime_ns = 0) {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = map_.find(ino);
-    if (it != map_.end()) {
+    Bucket& b = buckets_[ino & (kBuckets - 1)];
+    {
+      std::shared_lock<std::shared_mutex> slock(b.mu);
+      auto it = b.map.find(ino);
+      if (it != b.map.end()) {
+        return it->second;
+      }
+    }
+    std::unique_lock<std::shared_mutex> ulock(b.mu);
+    auto it = b.map.find(ino);
+    if (it != b.map.end()) {
       return it->second;
     }
     auto pub = std::make_shared<InodePub>(initial_len, mtime_ns);
-    map_.emplace(ino, pub);
+    b.map.emplace(ino, pub);
     return pub;
   }
 
   std::shared_ptr<InodePub> Find(Ino ino) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = map_.find(ino);
-    return it != map_.end() ? it->second : nullptr;
+    const Bucket& b = buckets_[ino & (kBuckets - 1)];
+    std::shared_lock<std::shared_mutex> lock(b.mu);
+    auto it = b.map.find(ino);
+    return it != b.map.end() ? it->second : nullptr;
   }
 
   void Erase(Ino ino) {
-    std::lock_guard<std::mutex> lock(mu_);
-    map_.erase(ino);
+    Bucket& b = buckets_[ino & (kBuckets - 1)];
+    std::unique_lock<std::shared_mutex> lock(b.mu);
+    b.map.erase(ino);
   }
 
  private:
-  mutable std::mutex mu_;
-  std::map<Ino, std::shared_ptr<InodePub>> map_;
+  struct alignas(64) Bucket {
+    mutable std::shared_mutex mu;
+    std::unordered_map<Ino, std::shared_ptr<InodePub>> map;
+  };
+  std::array<Bucket, kBuckets> buckets_;
 };
 
 }  // namespace sn

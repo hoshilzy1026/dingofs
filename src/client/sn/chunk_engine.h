@@ -84,9 +84,15 @@ class ChunkEngine {
   // Async variants for concurrent chaos drivers.
   using StatusCb = std::function<void(int rc)>;
   using ReadCb = std::function<void(int rc, uint32_t bytes)>;
+  using RawStatusCb = void (*)(void* ctx, int rc);
+  using RawReadCb = void (*)(void* ctx, int rc, uint32_t bytes);
   void WriteAsync(Ino ino, uint64_t off, const void* data, uint32_t len,
                   WriteFlags flags, StatusCb cb);
   void ReadAsync(Ino ino, uint64_t off, void* buf, uint32_t len, ReadCb cb);
+  void WriteAsyncRaw(Ino ino, uint64_t off, const void* data, uint32_t len,
+                     WriteFlags flags, RawStatusCb cb, void* ctx);
+  void ReadAsyncRaw(Ino ino, uint64_t off, void* buf, uint32_t len,
+                    RawReadCb cb, void* ctx);
   void FsyncAsync(Ino ino, uint64_t* seen_wb_err_seq, StatusCb cb);
   void TruncateAsync(Ino ino, uint64_t new_len, StatusCb cb);
   void FallocateAsync(Ino ino, FallocateMode mode, uint64_t off, uint64_t len,
