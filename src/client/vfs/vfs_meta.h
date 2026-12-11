@@ -145,7 +145,7 @@ struct DaosInfo {
   uint32_t dkey_buckets{64};
   std::string rp_oclass{"RP_2G1"};
   std::string ec_oclass{"EC_2P1G1"};
-  uint32_t ec_cell_sz{131072};
+  uint32_t ec_cell_sz{65536};
   uint32_t full_stripe_bytes{262144};
 
   uint32_t rd_fac{1};

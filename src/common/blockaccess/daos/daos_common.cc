@@ -515,7 +515,7 @@ bool NormalizeAndValidateDaosLayout(DaosOptions* opts, std::string* err) {
   }
 
   if (opts->ec_cell_sz == 0) {
-    opts->ec_cell_sz = 131072;
+    opts->ec_cell_sz = 65536;
   }
   if (opts->ec_cell_sz < 4096 || (opts->ec_cell_sz % 4096) != 0) {
     return fail("DAOS ec_cell_sz must be a multiple of 4096 (>= 4096), got " +
@@ -537,7 +537,7 @@ bool NormalizeAndValidateDaosLayout(DaosOptions* opts, std::string* err) {
                   opts->ec_oclass);
     }
     if (opts->full_stripe_bytes == 0) {
-      opts->full_stripe_bytes = k * opts->ec_cell_sz;
+      opts->full_stripe_bytes = 262144;
     }
   }
 

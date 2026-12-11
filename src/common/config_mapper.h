@@ -49,7 +49,7 @@ static inline void FillDaosOptionsFromProto(
       daos_info.rp_oclass().empty() ? "RP_2G1" : daos_info.rp_oclass();
   out->ec_oclass = daos_info.ec_oclass();
   out->ec_cell_sz =
-      daos_info.ec_cell_sz() > 0 ? daos_info.ec_cell_sz() : 131072;
+      daos_info.ec_cell_sz() > 0 ? daos_info.ec_cell_sz() : 65536;
   out->full_stripe_bytes = daos_info.full_stripe_bytes();
   out->rd_fac = daos_info.has_rd_fac() ? daos_info.rd_fac() : 1;
   out->rd_lvl = daos_info.rd_lvl() > 0 ? daos_info.rd_lvl() : 2;

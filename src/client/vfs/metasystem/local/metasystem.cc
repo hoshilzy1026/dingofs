@@ -1822,7 +1822,7 @@ void LocalMetaSystem::SetFsStorageInfo(mds::FsInfoEntry& fs_info,
     opts.fs_id = fs_info.fs_id();
     opts.fs_name = fs_info.fs_name();
     opts.pool = storage_info_map["pool"];
-    opts.ec_cell_sz = 0;  // 0 = 131072 for new container, or inherit existing
+    opts.ec_cell_sz = 0;  // 0 = 65536 for new container, or inherit existing
     if (storage_info_map.count("sys")) opts.sys = storage_info_map["sys"];
     if (storage_info_map.count("exclusive")) {
       opts.exclusive_container = (storage_info_map["exclusive"] != "false" &&

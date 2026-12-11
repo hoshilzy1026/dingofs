@@ -72,7 +72,7 @@ TEST(DaosLayoutTest, NormalizesDefaultsAndComputesFullStripeBytes) {
   EXPECT_EQ(opts.dkey_buckets, 64u);
   EXPECT_EQ(opts.rp_oclass, "RP_2G1");
   EXPECT_EQ(opts.ec_oclass, "EC_2P1G1");
-  EXPECT_EQ(opts.ec_cell_sz, 131072u);
+  EXPECT_EQ(opts.ec_cell_sz, 65536u);
   EXPECT_EQ(opts.full_stripe_bytes, 262144u);
   EXPECT_EQ(opts.rd_lvl, 2u);
   EXPECT_EQ(opts.csum, "crc32");
@@ -194,7 +194,7 @@ TEST(DaosLayoutTest, SerializesAndVerifiesContainerAttrDetectingAnyDrift) {
   expect_drift([](DaosOptions* o) { o->dkey_buckets = 32; });
   expect_drift([](DaosOptions* o) { o->rp_oclass = "RP_3G1"; });
   expect_drift([](DaosOptions* o) { o->ec_oclass = "EC_4P2G1"; });
-  expect_drift([](DaosOptions* o) { o->ec_cell_sz = 65536; });
+  expect_drift([](DaosOptions* o) { o->ec_cell_sz = 131072; });
   expect_drift([](DaosOptions* o) { o->full_stripe_bytes = 524288; });
 
   EXPECT_FALSE(VerifyDaosLayoutAttrJson("{broken_json", base, &err));
@@ -273,15 +273,18 @@ TEST(DaosAddressingTest, DualRedundancyAndPutGetDeleteRoutingConsistency) {
   opts.dkey_buckets = 16;
   opts.rp_oclass = "RP_2G1";
   opts.ec_oclass = "EC_2P1G1";
-  opts.ec_cell_sz = 131072;
+  opts.ec_cell_sz = 65536;
+  opts.full_stripe_bytes = 0;
   std::string err;
   ASSERT_TRUE(NormalizeAndValidateDaosLayout(&opts, &err)) << err;
   ASSERT_EQ(opts.full_stripe_bytes, 262144u);
 
-  // Small tail / random write blocks (< 256 KiB) -> RP table.
+  // Small tail / random write blocks (< 256 KiB, including 128 KiB) -> RP table.
   BlockKey small_k(5001, 0, 4096);
+  BlockKey small_128k(5001, 2, 131072);
   BlockKey edge_rp_k(5001, 1, 262143);
   EXPECT_FALSE(RouteDaosBlockKey(small_k.StoreKey(), 4096, opts).use_ec);
+  EXPECT_FALSE(RouteDaosBlockKey(small_128k.StoreKey(), 131072, opts).use_ec);
   EXPECT_FALSE(RouteDaosBlockKey(edge_rp_k.StoreKey(), 262143, opts).use_ec);
 
   // Full stripe (256 KiB) and 4 MiB blocks -> EC table, AND Get/Range/Delete

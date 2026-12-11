@@ -234,7 +234,7 @@ class Helper {
     r.dkey_buckets = d.dkey_buckets() > 0 ? d.dkey_buckets() : 64;
     r.rp_oclass = d.rp_oclass().empty() ? "RP_2G1" : d.rp_oclass();
     r.ec_oclass = d.ec_oclass();
-    r.ec_cell_sz = d.ec_cell_sz() > 0 ? d.ec_cell_sz() : 131072;
+    r.ec_cell_sz = d.ec_cell_sz() > 0 ? d.ec_cell_sz() : 65536;
     r.full_stripe_bytes = d.full_stripe_bytes();
     r.rd_fac = d.has_rd_fac() ? d.rd_fac() : 1;
     r.rd_lvl = d.rd_lvl() > 0 ? d.rd_lvl() : 2;

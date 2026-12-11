@@ -65,8 +65,8 @@ DEFINE_string(daos_rp_oclass, "RP_2G1", "createfs: daos replica object class for
 DEFINE_string(daos_ec_oclass, "EC_2P1G1", "createfs: daos EC object class for full-stripe blocks (or NONE)");
 DEFINE_uint32(daos_ec_cell_sz, 0,
               "createfs: daos container EC cell size in bytes "
-              "(0 = 131072 for new exclusive container, or inherit existing container)");
-DEFINE_uint32(daos_full_stripe_bytes, 0, "createfs: dual-redundancy threshold in bytes (0 = k * ec_cell_sz)");
+              "(0 = 65536 for new exclusive container, or inherit existing container)");
+DEFINE_uint32(daos_full_stripe_bytes, 0, "createfs: dual-redundancy threshold in bytes (0 = default 262144)");
 DEFINE_uint32(daos_rd_fac, 1, "createfs: daos container redundancy factor (RF1=1, RF2=2)");
 DEFINE_uint32(daos_rd_lvl, 2, "createfs: daos container fault-domain level (RANK=1, NODE=2)");
 DEFINE_string(daos_csum, "crc32", "createfs: daos checksum algorithm (crc32/crc64/crc16/adler32/off)");

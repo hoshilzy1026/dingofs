@@ -27,6 +27,7 @@
 #include "client/vfs/common/helper.h"
 #include "client/vfs/metasystem/mds/helper.h"
 #include "client/vfs/vfs_meta.h"
+#include "common/blockaccess/daos/daos_accesser.h"
 #include "common/status.h"
 #include "common/trace/context.h"
 #include "dingofs/error.pb.h"
@@ -51,6 +52,26 @@ DEFINE_string(vfs_memory_fs_s3_endpoint, "http://10.220.68.19:80",
               "S3 endpoint reported in MemoryMetaSystem FsInfo");
 DEFINE_string(vfs_memory_fs_s3_bucket, "dummy-fs",
               "S3 bucket name reported in MemoryMetaSystem FsInfo");
+DEFINE_string(vfs_memory_fs_daos_pool, "",
+              "DAOS pool label or UUID for MemoryMetaSystem (non-empty enables DAOS)");
+DEFINE_string(vfs_memory_fs_daos_container, "",
+              "DAOS container label/UUID for MemoryMetaSystem (empty = auto dingofs_mem_<fs_name>)");
+DEFINE_string(vfs_memory_fs_daos_sys, "",
+              "DAOS system name for MemoryMetaSystem");
+DEFINE_string(vfs_memory_fs_daos_rp_oclass, "RP_2G1",
+              "DAOS replica oclass for MemoryMetaSystem");
+DEFINE_string(vfs_memory_fs_daos_ec_oclass, "EC_2P1G1",
+              "DAOS EC oclass for MemoryMetaSystem");
+DEFINE_uint32(vfs_memory_fs_daos_shards, 1024,
+              "DAOS shard count for MemoryMetaSystem");
+DEFINE_uint32(vfs_memory_fs_daos_buckets, 64,
+              "DAOS dkey buckets for MemoryMetaSystem");
+DEFINE_string(vfs_memory_fs_daos_csum, "off",
+              "DAOS checksum algorithm for MemoryMetaSystem");
+DEFINE_uint32(vfs_memory_fs_daos_rd_fac, 1,
+              "DAOS redundancy factor for MemoryMetaSystem");
+DEFINE_uint32(vfs_memory_fs_daos_rd_lvl, 2,
+              "DAOS redundancy level for MemoryMetaSystem");
 
 static const uint32_t kFsID = 10000;
 static const uint64_t kRootIno = 1;
@@ -276,7 +297,6 @@ static pb::mds::FsInfo GenFsInfo() {
   fs_info.set_fs_name(FLAGS_vfs_memory_fs_name);
   fs_info.set_block_size(kDefaultBlockSize);
   fs_info.set_chunk_size(kDefaultChunkSize);
-  fs_info.set_fs_type(pb::mds::FsType::S3);
   fs_info.set_owner("dengzihui");
   fs_info.set_capacity(INT64_MAX);
   fs_info.set_recycle_time_hour(24);
@@ -284,11 +304,58 @@ static pb::mds::FsInfo GenFsInfo() {
 
   fs_info.set_status(pb::mds::FsStatus::NORMAL);
 
-  auto* s3_info = fs_info.mutable_extra()->mutable_s3_info();
-  s3_info->set_ak(FLAGS_vfs_memory_fs_s3_ak);
-  s3_info->set_sk(FLAGS_vfs_memory_fs_s3_sk);
-  s3_info->set_endpoint(FLAGS_vfs_memory_fs_s3_endpoint);
-  s3_info->set_bucketname(FLAGS_vfs_memory_fs_s3_bucket);
+  if (!FLAGS_vfs_memory_fs_daos_pool.empty()) {
+    blockaccess::DaosOptions opts;
+    opts.use_fs_layout = true;
+    opts.fs_id = kFsID;
+    opts.fs_name = FLAGS_vfs_memory_fs_name;
+    opts.sys = FLAGS_vfs_memory_fs_daos_sys;
+    opts.pool = FLAGS_vfs_memory_fs_daos_pool;
+    opts.container = FLAGS_vfs_memory_fs_daos_container.empty()
+                         ? ("dingofs_mem_" + FLAGS_vfs_memory_fs_name)
+                         : FLAGS_vfs_memory_fs_daos_container;
+    opts.exclusive_container = true;
+    opts.ec_cell_sz = 0;
+    opts.obj_shards = FLAGS_vfs_memory_fs_daos_shards;
+    opts.dkey_buckets = FLAGS_vfs_memory_fs_daos_buckets;
+    opts.rp_oclass = FLAGS_vfs_memory_fs_daos_rp_oclass;
+    opts.ec_oclass = FLAGS_vfs_memory_fs_daos_ec_oclass;
+    opts.rd_fac = FLAGS_vfs_memory_fs_daos_rd_fac;
+    opts.rd_lvl = FLAGS_vfs_memory_fs_daos_rd_lvl;
+    opts.csum = FLAGS_vfs_memory_fs_daos_csum;
+    opts.csum_server_verify = (FLAGS_vfs_memory_fs_daos_csum != "off");
+    auto st = blockaccess::ProvisionDaosContainerForCreateFs(&opts, nullptr);
+    CHECK(st.IsOK()) << "ProvisionDaosContainerForCreateFs failed: " << st.ToString();
+
+    fs_info.set_fs_type(pb::mds::FsType::DAOS);
+    auto* d = fs_info.mutable_extra()->mutable_daos_info();
+    d->set_sys_name(opts.sys);
+    d->set_pool(opts.pool);
+    d->set_pool_uuid(opts.pool_uuid);
+    d->set_container(opts.container);
+    d->set_container_uuid(opts.container_uuid);
+    d->set_exclusive_container(opts.exclusive_container);
+    d->set_layout_version(opts.layout_version);
+    d->set_otype(opts.otype);
+    d->set_obj_shards(opts.obj_shards);
+    d->set_dkey_buckets(opts.dkey_buckets);
+    d->set_rp_oclass(opts.rp_oclass);
+    d->set_ec_oclass(opts.ec_oclass);
+    d->set_ec_cell_sz(opts.ec_cell_sz);
+    d->set_full_stripe_bytes(opts.full_stripe_bytes);
+    d->set_rd_fac(opts.rd_fac);
+    d->set_rd_lvl(opts.rd_lvl);
+    d->set_csum(opts.csum);
+    d->set_csum_chunk_size(opts.csum_chunk_size);
+    d->set_csum_server_verify(opts.csum_server_verify);
+  } else {
+    fs_info.set_fs_type(pb::mds::FsType::S3);
+    auto* s3_info = fs_info.mutable_extra()->mutable_s3_info();
+    s3_info->set_ak(FLAGS_vfs_memory_fs_s3_ak);
+    s3_info->set_sk(FLAGS_vfs_memory_fs_s3_sk);
+    s3_info->set_endpoint(FLAGS_vfs_memory_fs_s3_endpoint);
+    s3_info->set_bucketname(FLAGS_vfs_memory_fs_s3_bucket);
+  }
 
   LOG(INFO) << fmt::format("gen fs info: {}", fs_info.ShortDebugString());
   return fs_info;

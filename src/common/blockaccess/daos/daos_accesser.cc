@@ -938,12 +938,6 @@ Status ProvisionDaosContainerForCreateFs(DaosOptions* opts,
               std::to_string(real_cell_sz));
         }
         opts->ec_cell_sz = static_cast<uint32_t>(real_cell_sz);
-        if (!opts->ec_oclass.empty()) {
-          const uint32_t k = ParseDaosEcDataCells(opts->ec_oclass);
-          if (k > 0) {
-            opts->full_stripe_bytes = k * opts->ec_cell_sz;
-          }
-        }
       }
     }
     daos_prop_free(qprop);
