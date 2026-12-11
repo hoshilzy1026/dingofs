@@ -34,6 +34,8 @@ class ShardLayout {
  public:
   // Reads --shards / --cpuset / --pin_cpu.
   static StatusOr<ShardLayout> Plan();
+  static ShardLayout FromCpus(std::vector<int> cpu_of_shard);
+  static ShardLayout Unpinned(unsigned shard_count);
 
   int CpuOf(unsigned shard) const { return cpu_of_shard_[shard]; }
   unsigned shard_count() const {
@@ -53,9 +55,13 @@ class ShardLayout {
 // / SpawnOn / RunOnAndWait from outside -- and none of those needs a handle.
 // So nothing below the thing that owns main() has a reason to hold a Runtime,
 // and no component takes one at construction.
+struct RuntimeOptions {
+  bool enable_io_ring = true;
+};
+
 class Runtime {
  public:
-  explicit Runtime(ShardLayout layout);
+  explicit Runtime(ShardLayout layout, RuntimeOptions options = {});
   ~Runtime();
 
   Runtime(const Runtime&) = delete;
@@ -75,6 +81,7 @@ class Runtime {
   struct StopWork;  // defined in runtime.cc; one per shard, posted once
 
   ShardLayout layout_;
+  RuntimeOptions options_;
   LifecycleBarrier barrier_;
   std::atomic<State> state_{State::kIdle};
   std::vector<std::thread> threads_;

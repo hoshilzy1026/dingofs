@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <sstream>
@@ -443,12 +444,12 @@ ParsedDingoBlockKey ParseDingoBlockKey(std::string_view key,
   return ParsedDingoBlockKey{packed, sz, false};
 }
 
-DaosKeyRoute RouteDaosBlockKey(std::string_view key, uint64_t fallback_size,
-                               const DaosOptions& opts) {
-  const ParsedDingoBlockKey parsed = ParseDingoBlockKey(key, fallback_size);
+namespace {
+
+DaosKeyRoute RoutePackedAkey(uint64_t akey_u64, uint32_t block_size,
+                             bool has_intrinsic_size, const DaosOptions& opts) {
   uint64_t h1 = 0, h2 = 0;
-  DaosMurmurHash3_128(&parsed.akey_u64, sizeof(uint64_t), 0x53485244ULL, &h1,
-                      &h2);
+  DaosMurmurHash3_128(&akey_u64, sizeof(uint64_t), 0x53485244ULL, &h1, &h2);
   const size_t nshards = opts.obj_shards > 0 ? opts.obj_shards : 1024;
   const size_t nbuckets = opts.dkey_buckets > 0 ? opts.dkey_buckets : 64;
   const size_t s_idx = IsPowerOfTwoU32(static_cast<uint32_t>(nshards))
@@ -458,17 +459,50 @@ DaosKeyRoute RouteDaosBlockKey(std::string_view key, uint64_t fallback_size,
                            ? (static_cast<size_t>(h2) & (nbuckets - 1))
                            : (static_cast<size_t>(h2) % nbuckets);
   const bool has_ec = !opts.ec_oclass.empty() && opts.full_stripe_bytes > 0;
-  const bool use_ec = has_ec && parsed.has_intrinsic_size &&
-                      (parsed.block_size >= opts.full_stripe_bytes);
+  const bool use_ec =
+      has_ec && has_intrinsic_size && (block_size >= opts.full_stripe_bytes);
   return DaosKeyRoute{
       .shard_index = s_idx,
       .bucket_index = b_idx,
       .dkey_u64 = static_cast<uint64_t>(b_idx) + 1,
-      .akey_u64 = parsed.akey_u64,
+      .akey_u64 = akey_u64,
       .use_ec = use_ec,
-      .block_size = parsed.block_size,
-      .has_intrinsic_size = parsed.has_intrinsic_size,
+      .block_size = block_size,
+      .has_intrinsic_size = has_intrinsic_size,
   };
+}
+
+}  // namespace
+
+DaosKeyRoute RouteDaosBlockKey(std::string_view key, uint64_t fallback_size,
+                               const DaosOptions& opts) {
+  const ParsedDingoBlockKey parsed = ParseDingoBlockKey(key, fallback_size);
+  return RoutePackedAkey(parsed.akey_u64, parsed.block_size,
+                         parsed.has_intrinsic_size, opts);
+}
+
+DaosKeyRoute RouteDaosBlock(uint64_t slice_id, uint32_t block_index,
+                            uint32_t block_size, const DaosOptions& opts) {
+  constexpr uint32_t kIndexBits = 20;
+  constexpr uint64_t kIndexMask = (1ULL << kIndexBits) - 1;
+  constexpr uint64_t kMaxInlineSliceId = (1ULL << 43) - 1;
+  uint64_t akey_u64 = 0;
+  if (slice_id <= kMaxInlineSliceId && block_index <= kIndexMask) {
+    akey_u64 = (slice_id << kIndexBits) |
+               (static_cast<uint64_t>(block_index) & kIndexMask);
+  } else {
+    char buf[96];
+    const int len = std::snprintf(buf, sizeof(buf), "%llu_%u_%u",
+                                  static_cast<unsigned long long>(slice_id),
+                                  static_cast<unsigned>(block_index),
+                                  static_cast<unsigned>(block_size));
+    uint64_t h1 = 0, h2 = 0;
+    DaosMurmurHash3_128(buf, static_cast<size_t>(len), 0x5536344bULL, &h1,
+                        &h2);
+    akey_u64 = (1ULL << 63) | h1;
+  }
+  return RoutePackedAkey(akey_u64, block_size, /*has_intrinsic_size=*/true,
+                         opts);
 }
 
 bool NormalizeAndValidateDaosLayout(DaosOptions* opts, std::string* err) {
@@ -536,8 +570,25 @@ bool NormalizeAndValidateDaosLayout(DaosOptions* opts, std::string* err) {
       return fail("invalid DAOS ec_oclass (expected EC_<k>P<p>G... or NONE): " +
                   opts->ec_oclass);
     }
+    const uint64_t stripe_unit =
+        static_cast<uint64_t>(k) * static_cast<uint64_t>(opts->ec_cell_sz);
+    if (stripe_unit == 0 ||
+        stripe_unit > std::numeric_limits<uint32_t>::max()) {
+      return fail("DAOS EC stripe_unit overflow for k=" + std::to_string(k) +
+                  " ec_cell_sz=" + std::to_string(opts->ec_cell_sz));
+    }
     if (opts->full_stripe_bytes == 0) {
-      opts->full_stripe_bytes = 262144;
+      opts->full_stripe_bytes =
+          (262144ULL >= stripe_unit && (262144ULL % stripe_unit) == 0)
+              ? 262144U
+              : static_cast<uint32_t>(stripe_unit);
+    }
+    if (opts->full_stripe_bytes < stripe_unit ||
+        (opts->full_stripe_bytes % stripe_unit) != 0) {
+      return fail("DAOS full_stripe_bytes (" +
+                  std::to_string(opts->full_stripe_bytes) +
+                  ") must be a positive multiple of k * ec_cell_sz (" +
+                  std::to_string(stripe_unit) + ")");
     }
   }
 

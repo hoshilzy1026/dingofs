@@ -143,6 +143,10 @@ struct DaosKeyRoute {
 DaosKeyRoute RouteDaosBlockKey(std::string_view key, uint64_t fallback_size,
                                const DaosOptions& opts);
 
+// Zero-allocation routing helper for hot-path DAOS block I/O.
+DaosKeyRoute RouteDaosBlock(uint64_t slice_id, uint32_t block_index,
+                            uint32_t block_size, const DaosOptions& opts);
+
 // Fill defaults and validate power-of-two shards/buckets, otype, and stripe
 // parameters. Returns true if valid, false with human-readable *err otherwise.
 bool NormalizeAndValidateDaosLayout(DaosOptions* opts, std::string* err);

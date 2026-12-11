@@ -17,6 +17,8 @@
 #ifndef DINGOFS_BLOCKCACHE_CORE_RUNTIME_SHARD_H_
 #define DINGOFS_BLOCKCACHE_CORE_RUNTIME_SHARD_H_
 
+#include <optional>
+
 #include "blockcache/core/filesystem/io_ring.h"
 #include "blockcache/core/reactor/poller.h"
 #include "blockcache/core/reactor/reactor.h"
@@ -32,7 +34,8 @@ void BecomeShardThread(unsigned shard, int cpu);
 // Everything one shard thread owns, built and torn down on that thread.
 class Shard {
  public:
-  Shard(unsigned id, ShardInbox* inbox, Poller* mesh_poller);
+  Shard(unsigned id, ShardInbox* inbox, Poller* mesh_poller,
+        bool enable_io_ring = true);
 
   Shard(const Shard&) = delete;
   Shard& operator=(const Shard&) = delete;
@@ -44,7 +47,7 @@ class Shard {
   ShardInbox* inbox_;    // outside -> shard
   Poller* mesh_poller_;  // peer shards -> shard; null when it has no peer
   Reactor reactor_;
-  IoRing io_ring_;
+  std::optional<IoRing> io_ring_;
 };
 
 }  // namespace blockcache

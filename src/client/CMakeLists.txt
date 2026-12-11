@@ -14,6 +14,7 @@
 
 add_subdirectory(buffer)
 add_subdirectory(vfs)
+add_subdirectory(sn)
 add_subdirectory(fuse)
 
 add_executable(dingo-client main.cc)

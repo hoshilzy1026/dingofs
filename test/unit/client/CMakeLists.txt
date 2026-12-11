@@ -14,6 +14,7 @@
 
 add_subdirectory(vfs)
 add_subdirectory(fuse)
+add_subdirectory(sn)
 
 add_executable(test_client
   main.cc

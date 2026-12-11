@@ -41,14 +41,21 @@ void BecomeShardThread(unsigned shard, int cpu) {
   memory::ShardInit(shard, cpu != kNoCpu ? GetNumaNode(cpu) : kNoNumaNode);
 }
 
-Shard::Shard(unsigned id, ShardInbox* inbox, Poller* mesh_poller)
+Shard::Shard(unsigned id, ShardInbox* inbox, Poller* mesh_poller,
+             bool enable_io_ring)
     : id_(id), inbox_(inbox), mesh_poller_(mesh_poller), reactor_(id) {
+  if (enable_io_ring) {
+    io_ring_.emplace();
+  }
   Mesh::Instance().AttachReactor(id, &reactor_);
 }
 
 void Shard::Run(LifecycleBarrier& barrier) {
   {
-    const PollerRegistration io_ring_registration(reactor_, &io_ring_);
+    std::optional<PollerRegistration> io_ring_registration;
+    if (io_ring_.has_value()) {
+      io_ring_registration.emplace(reactor_, &*io_ring_);
+    }
     inbox_->Open(&reactor_);
     const PollerRegistration inbox_registration(reactor_, inbox_);
     std::optional<PollerRegistration> mesh_registration;

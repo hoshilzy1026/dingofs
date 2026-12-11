@@ -80,6 +80,20 @@ StatusOr<ShardLayout> ShardLayout::Plan() {
   return ShardLayout(std::move(cpu_of_shard));
 }
 
+ShardLayout ShardLayout::FromCpus(std::vector<int> cpu_of_shard) {
+  if (cpu_of_shard.empty()) {
+    cpu_of_shard.push_back(kNoCpu);
+  }
+  return ShardLayout(std::move(cpu_of_shard));
+}
+
+ShardLayout ShardLayout::Unpinned(unsigned shard_count) {
+  if (shard_count == 0) {
+    shard_count = 1;
+  }
+  return ShardLayout(std::vector<int>(shard_count, kNoCpu));
+}
+
 // Stop is delivered through the inbox, so a shard stops itself on its own
 // thread rather than being stopped from under one.
 struct Runtime::StopWork : InboxWork {
@@ -88,8 +102,9 @@ struct Runtime::StopWork : InboxWork {
   }
 };
 
-Runtime::Runtime(ShardLayout layout)
+Runtime::Runtime(ShardLayout layout, RuntimeOptions options)
     : layout_(std::move(layout)),
+      options_(options),
       barrier_(layout_.shard_count()),
       stops_(std::make_unique<StopWork[]>(layout_.shard_count())) {}
 
@@ -114,7 +129,8 @@ void Runtime::Start() {
     threads_.emplace_back([this, s] {
       BecomeShardThread(s, layout_.CpuOf(s));
       Mesh& mesh = Mesh::Instance();
-      Shard shard(s, &mesh.InboxFor(s), mesh.PollerFor(s));
+      Shard shard(s, &mesh.InboxFor(s), mesh.PollerFor(s),
+                  options_.enable_io_ring);
       shard.Run(barrier_);
     });
   }
