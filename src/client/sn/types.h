@@ -18,6 +18,8 @@
 #define DINGOFS_CLIENT_SN_TYPES_H_
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace dingofs {
 namespace client {
@@ -27,6 +29,8 @@ using Ino = uint64_t;
 using SliceId = uint64_t;
 using ChunkIdx = uint64_t;
 using SeqNo = uint64_t;
+
+inline constexpr Ino kRootIno = 1;
 
 // Distinct internal error indicating a block declared present in MDS slice
 // metadata could not be found in DAOS (must NEVER be silently zero-filled).
@@ -40,6 +44,7 @@ inline constexpr int kDerUnreach = 1006;
 inline constexpr int kDerTimedout = 1011;
 inline constexpr int kDerExcluded = 1032;
 inline constexpr int kDerStale = 2007;
+inline constexpr int kDerCsum = 2021;
 
 // P1-9: Rebuild pool/container/object handles ONLY on true handle invalidation
 // (-DER_NO_HDL). On DAOS 2.6.5, DER_EVICTED is deprecated to DER_EXCLUDED
@@ -61,6 +66,28 @@ enum class FallocateMode : uint8_t {
   kCollapseRange = 3,
 };
 
+enum class FileType : uint8_t {
+  kFile = 0,
+  kDir = 1,
+  kSymlink = 2,
+};
+
+enum class XattrFlags : uint8_t {
+  kCreateOrReplace = 0,
+  kCreate = 1,
+  kReplace = 2,
+};
+
+enum class FlockOp : uint8_t {
+  kUnlock = 0,
+  kShared = 1,
+  kExclusive = 2,
+};
+
+inline constexpr int kAccessRead = 4;
+inline constexpr int kAccessWrite = 2;
+inline constexpr int kAccessExec = 1;
+
 struct Slice {
   SliceId id{0};
   uint32_t pos{0};   // byte offset within chunk
@@ -72,14 +99,44 @@ struct Slice {
 
 struct Attr {
   Ino ino{0};
+  FileType type{FileType::kFile};
   uint64_t length{0};
   uint64_t version{0};
+  uint64_t atime_ns{0};
   uint64_t mtime_ns{0};
   uint64_t ctime_ns{0};
   uint32_t mode{0644};
   uint32_t uid{0};
   uint32_t gid{0};
   uint32_t nlink{1};
+};
+
+struct DirEntry {
+  std::string name;
+  Ino ino{0};
+  FileType type{FileType::kFile};
+};
+
+struct SetAttrReq {
+  bool has_mode{false};
+  uint32_t mode{0};
+  bool has_uid{false};
+  uint32_t uid{0};
+  bool has_gid{false};
+  uint32_t gid{0};
+  bool has_size{false};
+  uint64_t size{0};
+  bool has_atime{false};
+  uint64_t atime_ns{0};
+  bool has_mtime{false};
+  uint64_t mtime_ns{0};
+};
+
+struct PeerCred {
+  uint32_t pid{0};
+  uint32_t uid{0};
+  uint32_t gid{0};
+  std::vector<uint32_t> groups;
 };
 
 }  // namespace sn

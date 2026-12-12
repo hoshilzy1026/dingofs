@@ -17,6 +17,10 @@ set(DINGOFS_SN_SRCS
   sn_runtime.cc
   memory_async_meta.cc
   chunk_engine.cc
+  daemon_lock.cc
+  shm_channel.cc
+  sn_daemon.cc
+  sn_sdk.cc
 )
 
 if(WITH_LIBDAOS)

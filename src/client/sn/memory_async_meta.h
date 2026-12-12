@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -49,6 +50,23 @@ class MemoryAsyncMeta final : public IAsyncMeta {
     kRollbackFile = 6,
     kSetAttrSize = 7,
     kFallocate = 8,
+    kLookup = 9,
+    kMkdir = 10,
+    kCreateNode = 11,
+    kUnlink = 12,
+    kRmdir = 13,
+    kRename = 14,
+    kLink = 15,
+    kSymlink = 16,
+    kReadlink = 17,
+    kReaddir = 18,
+    kSetAttr = 19,
+    kSetXattr = 20,
+    kGetXattr = 21,
+    kRemoveXattr = 22,
+    kListXattr = 23,
+    kOpenSession = 24,
+    kCloseSession = 25,
   };
 
   struct Config {
@@ -93,12 +111,39 @@ class MemoryAsyncMeta final : public IAsyncMeta {
   void Fallocate(Ino ino, FallocateMode mode, uint64_t off, uint64_t len,
                  MetaAttrCb cb) override;
 
+  // Extended POSIX namespace & session metadata (Phase 2).
+  void Lookup(Ino parent, const std::string& name, MetaAttrCb cb) override;
+  void Mkdir(Ino parent, const std::string& name, uint32_t mode, uint32_t uid,
+             uint32_t gid, MetaAttrCb cb) override;
+  void CreateNode(Ino parent, const std::string& name, uint32_t mode,
+                  uint32_t uid, uint32_t gid, bool excl,
+                  MetaAttrCb cb) override;
+  void Unlink(Ino parent, const std::string& name, MetaVoidCb cb) override;
+  void Rmdir(Ino parent, const std::string& name, MetaVoidCb cb) override;
+  void Rename(Ino old_parent, const std::string& old_name, Ino new_parent,
+              const std::string& new_name, MetaVoidCb cb) override;
+  void Link(Ino ino, Ino new_parent, const std::string& new_name,
+            MetaAttrCb cb) override;
+  void Symlink(Ino parent, const std::string& name, const std::string& target,
+               uint32_t uid, uint32_t gid, MetaAttrCb cb) override;
+  void Readlink(Ino ino, MetaReadlinkCb cb) override;
+  void Readdir(Ino dir, MetaReaddirCb cb) override;
+  void SetAttr(Ino ino, const SetAttrReq& req, MetaAttrCb cb) override;
+  void SetXattr(Ino ino, const std::string& name, const std::string& val,
+                XattrFlags flags, MetaVoidCb cb) override;
+  void GetXattr(Ino ino, const std::string& name, MetaXattrGetCb cb) override;
+  void RemoveXattr(Ino ino, const std::string& name, MetaVoidCb cb) override;
+  void ListXattr(Ino ino, MetaXattrListCb cb) override;
+  void OpenSession(Ino ino, uint64_t session_id, MetaVoidCb cb) override;
+  void CloseSession(Ino ino, uint64_t session_id, MetaVoidCb cb) override;
+
   // Test & chaos helpers modeling server-side MDS state and faults.
   void AdvanceClockMs(uint64_t delta_ms);
   uint64_t NowMs() const;
 
   void SetQuotaBytes(uint64_t quota_bytes);
   uint64_t UsedBytes() const;
+  bool HasInodeForTest(Ino ino) const;
 
   int CompactChunk(Ino ino, ChunkIdx chunk_idx,
                    std::vector<Slice> merged_slices);
@@ -123,7 +168,14 @@ class MemoryAsyncMeta final : public IAsyncMeta {
 
   struct InodeState {
     Attr attr;
+    Ino parent_ino{kRootIno};
+    bool auto_created_root{false};
+    uint64_t file_bytes{0};
     std::map<ChunkIdx, ChunkState> chunks;
+    std::map<std::string, DirEntry> children;
+    std::string symlink_target;
+    std::map<std::string, std::string> xattrs;
+    std::unordered_set<uint64_t> open_sessions;
   };
 
   struct FaultRule {
@@ -152,12 +204,15 @@ class MemoryAsyncMeta final : public IAsyncMeta {
   const InodeBucket& BucketFor(Ino ino) const {
     return buckets_[ino & (kInodeBuckets - 1)];
   }
+  InodeState* FindInodeLocked(Ino ino);
+  void ReleaseInodeQuotaLocked(const InodeState& st);
   int TryReserveQuota(uint64_t add_bytes);
 
   Config cfg_;
   std::atomic<uint64_t> quota_bytes_;
   std::atomic<uint64_t> now_ms_{1000};
   std::atomic<SliceId> next_slice_id_{1};
+  std::atomic<Ino> next_ino_{100000};
   std::atomic<uint64_t> used_bytes_{0};
   std::atomic<bool> has_faults_{false};
   std::array<InodeBucket, kInodeBuckets> buckets_;

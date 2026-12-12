@@ -64,7 +64,34 @@ void MemoryAsyncMeta::HeldRpc::FailWithoutApply(int rc) {
 
 MemoryAsyncMeta::MemoryAsyncMeta() : MemoryAsyncMeta(Config{}) {}
 
-MemoryAsyncMeta::MemoryAsyncMeta(Config cfg) : cfg_(cfg), quota_bytes_(cfg.quota_bytes) {}
+MemoryAsyncMeta::MemoryAsyncMeta(Config cfg)
+    : cfg_(cfg), quota_bytes_(cfg.quota_bytes) {
+  InodeState root;
+  root.attr.ino = kRootIno;
+  root.attr.type = FileType::kDir;
+  root.attr.mode = 0755;
+  root.attr.nlink = 2;
+  root.attr.version = 1;
+  const uint64_t ts = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+  root.attr.atime_ns = ts;
+  root.attr.mtime_ns = ts;
+  root.attr.ctime_ns = ts;
+  root.parent_ino = kRootIno;
+  root.auto_created_root = true;
+  BucketFor(kRootIno).inodes.emplace(kRootIno, std::move(root));
+}
+
+MemoryAsyncMeta::InodeState* MemoryAsyncMeta::FindInodeLocked(Ino ino) {
+  auto& b = BucketFor(ino);
+  auto it = b.inodes.find(ino);
+  return it != b.inodes.end() ? &it->second : nullptr;
+}
+
+void MemoryAsyncMeta::ReleaseInodeQuotaLocked(const InodeState& st) {
+  if (st.file_bytes > 0) {
+    used_bytes_.fetch_sub(st.file_bytes, std::memory_order_acq_rel);
+  }
+}
 
 void MemoryAsyncMeta::PurgeExpiredCompactedLocked(ChunkState* chunk) {
   auto& vec = chunk->compacted_slices;
@@ -261,18 +288,21 @@ void MemoryAsyncMeta::CreateFile(Ino ino, uint64_t initial_len, MetaAttrCb cb) {
         {
           auto& b = BucketFor(ino);
           std::lock_guard<std::mutex> lock(b.mu);
-          if (b.inodes.find(ino) != b.inodes.end()) {
+          auto it = b.inodes.find(ino);
+          if (it != b.inodes.end() && !it->second.auto_created_root) {
             rc = -EEXIST;
           } else {
             InodeState st;
             st.attr.ino = ino;
+            st.attr.type = FileType::kFile;
             st.attr.length = initial_len;
             st.attr.version = 1;
             const uint64_t ts = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            st.attr.atime_ns = ts;
             st.attr.ctime_ns = ts;
             st.attr.mtime_ns = ts;
             out = st.attr;
-            b.inodes.emplace(ino, std::move(st));
+            b.inodes[ino] = std::move(st);
           }
         }
         cb(forced_rc != 0 ? forced_rc : rc, out);
@@ -380,6 +410,7 @@ void MemoryAsyncMeta::WriteSlice(Ino ino, ChunkIdx chunk_idx,
         chunk.slices.push_back(s);
         if (is_real) {
           chunk.slice_id_set.insert(s.id);
+          inode.file_bytes += s.len;
         }
         ++chunk.version;
         const uint64_t end = chunk_idx * cfg_.chunk_size + s.pos + s.len;
@@ -412,6 +443,7 @@ void MemoryAsyncMeta::WriteSlice(Ino ino, ChunkIdx chunk_idx,
     if (TryReserveQuota(add_bytes) != 0) {
       return -EDQUOT;
     }
+    inode.file_bytes += add_bytes;
     const uint64_t c_base = chunk_idx * cfg_.chunk_size;
     uint64_t max_end = inode.attr.length;
     for (const Slice& s : to_append) {
@@ -654,6 +686,920 @@ void MemoryAsyncMeta::SetSimulatedDelayMs(OpType op, uint64_t delay_ms) {
   std::lock_guard<std::mutex> lock(mu_);
   has_faults_.store(true, std::memory_order_release);
   faults_[op].simulated_delay_ms = delay_ms;
+}
+
+
+bool MemoryAsyncMeta::HasInodeForTest(Ino ino) const {
+  const auto& b = BucketFor(ino);
+  std::lock_guard<std::mutex> lock(b.mu);
+  return b.inodes.find(ino) != b.inodes.end();
+}
+
+namespace {
+
+bool ValidChildName(const std::string& name) {
+  return !name.empty() && name != "." && name != ".." &&
+         name.find('/') == std::string::npos;
+}
+
+template <size_t kBuckets, typename Bucket>
+class MultiBucketLock {
+ public:
+  MultiBucketLock(std::array<Bucket, kBuckets>& buckets,
+                  std::initializer_list<Ino> inos) {
+    size_t n = 0;
+    std::array<size_t, 8> idxs{};
+    for (Ino ino : inos) {
+      if (ino == 0) continue;
+      idxs[n++] = static_cast<size_t>(ino & (kBuckets - 1));
+    }
+    std::sort(idxs.begin(), idxs.begin() + n);
+    for (size_t i = 0; i < n; ++i) {
+      if (i == 0 || idxs[i] != idxs[i - 1]) {
+        buckets[idxs[i]].mu.lock();
+        locked_[locked_n_++] = &buckets[idxs[i]].mu;
+      }
+    }
+  }
+
+  ~MultiBucketLock() {
+    for (size_t i = locked_n_; i > 0; --i) {
+      locked_[i - 1]->unlock();
+    }
+  }
+
+  MultiBucketLock(const MultiBucketLock&) = delete;
+  MultiBucketLock& operator=(const MultiBucketLock&) = delete;
+
+ private:
+  std::array<std::mutex*, 8> locked_{};
+  size_t locked_n_{0};
+};
+
+}  // namespace
+
+void MemoryAsyncMeta::Lookup(Ino parent, const std::string& name,
+                             MetaAttrCb cb) {
+  DispatchOrHold(
+      OpType::kLookup,
+      [this, parent, name, cb](int forced_rc) {
+        if (name.empty() || name.find('/') != std::string::npos) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+          return;
+        }
+        Ino target = 0;
+        {
+          auto& pb = BucketFor(parent);
+          std::lock_guard<std::mutex> lock(pb.mu);
+          auto pit = pb.inodes.find(parent);
+          if (pit == pb.inodes.end()) {
+            cb(forced_rc != 0 ? forced_rc : -ENOENT, Attr{});
+            return;
+          }
+          if (pit->second.attr.type != FileType::kDir) {
+            cb(forced_rc != 0 ? forced_rc : -ENOTDIR, Attr{});
+            return;
+          }
+          pit->second.auto_created_root = false;
+          if (name == ".") {
+            target = parent;
+          } else if (name == "..") {
+            target = pit->second.parent_ino;
+          } else {
+            auto cit = pit->second.children.find(name);
+            if (cit == pit->second.children.end()) {
+              cb(forced_rc != 0 ? forced_rc : -ENOENT, Attr{});
+              return;
+            }
+            target = cit->second.ino;
+          }
+        }
+        Attr out{};
+        int rc = 0;
+        {
+          auto& tb = BucketFor(target);
+          std::lock_guard<std::mutex> lock(tb.mu);
+          auto tit = tb.inodes.find(target);
+          if (tit == tb.inodes.end()) {
+            rc = -ENOENT;
+          } else {
+            out = tit->second.attr;
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, out);
+      },
+      [cb](int rc) { cb(rc, Attr{}); });
+}
+
+void MemoryAsyncMeta::Mkdir(Ino parent, const std::string& name, uint32_t mode,
+                            uint32_t uid, uint32_t gid, MetaAttrCb cb) {
+  DispatchOrHold(
+      OpType::kMkdir,
+      [this, parent, name, mode, uid, gid, cb](int forced_rc) {
+        if (!ValidChildName(name)) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+          return;
+        }
+        const Ino child_ino = next_ino_.fetch_add(1, std::memory_order_relaxed);
+        int rc = 0;
+        Attr out{};
+        {
+          MultiBucketLock<kInodeBuckets, InodeBucket> guard(
+              buckets_, {parent, child_ino});
+          InodeState* p = FindInodeLocked(parent);
+          if (p == nullptr) {
+            rc = -ENOENT;
+          } else if (p->attr.type != FileType::kDir) {
+            rc = -ENOTDIR;
+          } else if (p->children.find(name) != p->children.end()) {
+            rc = -EEXIST;
+          } else {
+            p->auto_created_root = false;
+            const uint64_t ts =
+                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            InodeState st;
+            st.attr.ino = child_ino;
+            st.attr.type = FileType::kDir;
+            st.attr.mode = mode & 07777U;
+            st.attr.uid = uid;
+            st.attr.gid = gid;
+            st.attr.nlink = 2;
+            st.attr.version = 1;
+            st.attr.atime_ns = ts;
+            st.attr.mtime_ns = ts;
+            st.attr.ctime_ns = ts;
+            st.parent_ino = parent;
+            out = st.attr;
+            BucketFor(child_ino).inodes.emplace(child_ino, std::move(st));
+            p->children.emplace(name,
+                                DirEntry{name, child_ino, FileType::kDir});
+            ++p->attr.nlink;
+            ++p->attr.version;
+            p->attr.mtime_ns = ts;
+            p->attr.ctime_ns = ts;
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, out);
+      },
+      [cb](int rc) { cb(rc, Attr{}); });
+}
+
+void MemoryAsyncMeta::CreateNode(Ino parent, const std::string& name,
+                                 uint32_t mode, uint32_t uid, uint32_t gid,
+                                 bool excl, MetaAttrCb cb) {
+  DispatchOrHold(
+      OpType::kCreateNode,
+      [this, parent, name, mode, uid, gid, excl, cb](int forced_rc) {
+        if (!ValidChildName(name)) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+          return;
+        }
+        const Ino new_ino = next_ino_.fetch_add(1, std::memory_order_relaxed);
+        int rc = 0;
+        Attr out{};
+        for (;;) {
+          Ino existing = 0;
+          {
+            auto& pb = BucketFor(parent);
+            std::lock_guard<std::mutex> lock(pb.mu);
+            InodeState* p = FindInodeLocked(parent);
+            if (p == nullptr) {
+              rc = -ENOENT;
+              break;
+            }
+            if (p->attr.type != FileType::kDir) {
+              rc = -ENOTDIR;
+              break;
+            }
+            p->auto_created_root = false;
+            auto cit = p->children.find(name);
+            if (cit != p->children.end()) {
+              if (excl) {
+                rc = -EEXIST;
+                break;
+              }
+              existing = cit->second.ino;
+            }
+          }
+          if (existing != 0) {
+            auto& eb = BucketFor(existing);
+            std::lock_guard<std::mutex> lock(eb.mu);
+            InodeState* e = FindInodeLocked(existing);
+            if (e == nullptr) {
+              continue;  // Raced with unlink; retry.
+            }
+            if (e->attr.type == FileType::kDir) {
+              rc = -EISDIR;
+            } else {
+              out = e->attr;
+              rc = 0;
+            }
+            break;
+          }
+
+          MultiBucketLock<kInodeBuckets, InodeBucket> guard(
+              buckets_, {parent, new_ino});
+          InodeState* p = FindInodeLocked(parent);
+          if (p == nullptr) {
+            rc = -ENOENT;
+            break;
+          }
+          if (p->attr.type != FileType::kDir) {
+            rc = -ENOTDIR;
+            break;
+          }
+          if (p->children.find(name) != p->children.end()) {
+            if (excl) {
+              rc = -EEXIST;
+              break;
+            }
+            continue;  // Raced on creation; re-read existing inode.
+          }
+          const uint64_t ts =
+              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+          InodeState st;
+          st.attr.ino = new_ino;
+          st.attr.type = FileType::kFile;
+          st.attr.mode = mode & 07777U;
+          st.attr.uid = uid;
+          st.attr.gid = gid;
+          st.attr.nlink = 1;
+          st.attr.version = 1;
+          st.attr.atime_ns = ts;
+          st.attr.mtime_ns = ts;
+          st.attr.ctime_ns = ts;
+          st.parent_ino = parent;
+          out = st.attr;
+          BucketFor(new_ino).inodes.emplace(new_ino, std::move(st));
+          p->children.emplace(name, DirEntry{name, new_ino, FileType::kFile});
+          ++p->attr.version;
+          p->attr.mtime_ns = ts;
+          p->attr.ctime_ns = ts;
+          rc = 0;
+          break;
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, out);
+      },
+      [cb](int rc) { cb(rc, Attr{}); });
+}
+
+void MemoryAsyncMeta::Unlink(Ino parent, const std::string& name, MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kUnlink,
+      [this, parent, name, cb](int forced_rc) {
+        if (!ValidChildName(name)) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL);
+          return;
+        }
+        int rc = 0;
+        for (;;) {
+          Ino child_ino = 0;
+          {
+            auto& pb = BucketFor(parent);
+            std::lock_guard<std::mutex> lock(pb.mu);
+            InodeState* p = FindInodeLocked(parent);
+            if (p == nullptr) {
+              rc = -ENOENT;
+              break;
+            }
+            if (p->attr.type != FileType::kDir) {
+              rc = -ENOTDIR;
+              break;
+            }
+            auto cit = p->children.find(name);
+            if (cit == p->children.end()) {
+              rc = -ENOENT;
+              break;
+            }
+            child_ino = cit->second.ino;
+          }
+
+          MultiBucketLock<kInodeBuckets, InodeBucket> guard(
+              buckets_, {parent, child_ino});
+          InodeState* p = FindInodeLocked(parent);
+          if (p == nullptr) {
+            rc = -ENOENT;
+            break;
+          }
+          auto cit = p->children.find(name);
+          if (cit == p->children.end()) {
+            rc = -ENOENT;
+            break;
+          }
+          if (cit->second.ino != child_ino) {
+            continue;
+          }
+          InodeState* c = FindInodeLocked(child_ino);
+          if (c == nullptr) {
+            p->children.erase(cit);
+            rc = 0;
+            break;
+          }
+          if (c->attr.type == FileType::kDir) {
+            rc = -EISDIR;
+            break;
+          }
+          const uint64_t ts =
+              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+          p->children.erase(cit);
+          ++p->attr.version;
+          p->attr.mtime_ns = ts;
+          p->attr.ctime_ns = ts;
+
+          if (c->attr.nlink > 0) --c->attr.nlink;
+          ++c->attr.version;
+          c->attr.ctime_ns = ts;
+          if (c->attr.nlink == 0 && c->open_sessions.empty()) {
+            ReleaseInodeQuotaLocked(*c);
+            BucketFor(child_ino).inodes.erase(child_ino);
+          }
+          rc = 0;
+          break;
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
+}
+
+void MemoryAsyncMeta::Rmdir(Ino parent, const std::string& name, MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kRmdir,
+      [this, parent, name, cb](int forced_rc) {
+        if (!ValidChildName(name)) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL);
+          return;
+        }
+        int rc = 0;
+        for (;;) {
+          Ino child_ino = 0;
+          {
+            auto& pb = BucketFor(parent);
+            std::lock_guard<std::mutex> lock(pb.mu);
+            InodeState* p = FindInodeLocked(parent);
+            if (p == nullptr) {
+              rc = -ENOENT;
+              break;
+            }
+            if (p->attr.type != FileType::kDir) {
+              rc = -ENOTDIR;
+              break;
+            }
+            auto cit = p->children.find(name);
+            if (cit == p->children.end()) {
+              rc = -ENOENT;
+              break;
+            }
+            child_ino = cit->second.ino;
+          }
+
+          MultiBucketLock<kInodeBuckets, InodeBucket> guard(
+              buckets_, {parent, child_ino});
+          InodeState* p = FindInodeLocked(parent);
+          if (p == nullptr) {
+            rc = -ENOENT;
+            break;
+          }
+          auto cit = p->children.find(name);
+          if (cit == p->children.end()) {
+            rc = -ENOENT;
+            break;
+          }
+          if (cit->second.ino != child_ino) {
+            continue;
+          }
+          InodeState* c = FindInodeLocked(child_ino);
+          if (c == nullptr) {
+            p->children.erase(cit);
+            rc = 0;
+            break;
+          }
+          if (c->attr.type != FileType::kDir) {
+            rc = -ENOTDIR;
+            break;
+          }
+          if (!c->children.empty()) {
+            rc = -ENOTEMPTY;
+            break;
+          }
+          const uint64_t ts =
+              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+          p->children.erase(cit);
+          if (p->attr.nlink > 2) --p->attr.nlink;
+          ++p->attr.version;
+          p->attr.mtime_ns = ts;
+          p->attr.ctime_ns = ts;
+
+          c->attr.nlink = 0;
+          ++c->attr.version;
+          c->attr.ctime_ns = ts;
+          if (c->open_sessions.empty()) {
+            BucketFor(child_ino).inodes.erase(child_ino);
+          }
+          rc = 0;
+          break;
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
+}
+
+void MemoryAsyncMeta::Rename(Ino old_parent, const std::string& old_name,
+                             Ino new_parent, const std::string& new_name,
+                             MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kRename,
+      [this, old_parent, old_name, new_parent, new_name, cb](int forced_rc) {
+        if (!ValidChildName(old_name) || !ValidChildName(new_name)) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL);
+          return;
+        }
+        int rc = 0;
+        for (;;) {
+          Ino old_ino = 0;
+          Ino dst_ino = 0;
+          {
+            MultiBucketLock<kInodeBuckets, InodeBucket> pguard(
+                buckets_, {old_parent, new_parent});
+            InodeState* op = FindInodeLocked(old_parent);
+            InodeState* np = FindInodeLocked(new_parent);
+            if (op == nullptr || np == nullptr) {
+              rc = -ENOENT;
+              break;
+            }
+            if (op->attr.type != FileType::kDir ||
+                np->attr.type != FileType::kDir) {
+              rc = -ENOTDIR;
+              break;
+            }
+            auto oit = op->children.find(old_name);
+            if (oit == op->children.end()) {
+              rc = -ENOENT;
+              break;
+            }
+            old_ino = oit->second.ino;
+            if (old_parent == new_parent && old_name == new_name) {
+              rc = 0;
+              old_ino = 0;
+              break;
+            }
+            auto nit = np->children.find(new_name);
+            if (nit != np->children.end()) {
+              dst_ino = nit->second.ino;
+            }
+          }
+          if (old_ino == 0) {
+            break;
+          }
+          if (old_ino == new_parent) {
+            rc = -EINVAL;
+            break;
+          }
+
+          // Guard against moving a directory into its own descendant.
+          if (old_parent != new_parent) {
+            bool loop_err = false;
+            Ino cur = new_parent;
+            for (int depth = 0; cur != kRootIno && cur != 0 && depth < 4096;
+                 ++depth) {
+              if (cur == old_ino) {
+                loop_err = true;
+                break;
+              }
+              auto& cbkt = BucketFor(cur);
+              std::lock_guard<std::mutex> lock(cbkt.mu);
+              InodeState* st = FindInodeLocked(cur);
+              if (st == nullptr) break;
+              cur = st->parent_ino;
+            }
+            if (loop_err) {
+              rc = -EINVAL;
+              break;
+            }
+          }
+
+          MultiBucketLock<kInodeBuckets, InodeBucket> guard(
+              buckets_, {old_parent, new_parent, old_ino, dst_ino});
+          InodeState* op = FindInodeLocked(old_parent);
+          InodeState* np = FindInodeLocked(new_parent);
+          if (op == nullptr || np == nullptr) {
+            rc = -ENOENT;
+            break;
+          }
+          auto oit = op->children.find(old_name);
+          if (oit == op->children.end()) {
+            rc = -ENOENT;
+            break;
+          }
+          auto nit = np->children.find(new_name);
+          const Ino cur_dst = nit != np->children.end() ? nit->second.ino : 0;
+          if (oit->second.ino != old_ino || cur_dst != dst_ino) {
+            continue;
+          }
+          InodeState* old_st = FindInodeLocked(old_ino);
+          if (old_st == nullptr) {
+            rc = -ENOENT;
+            break;
+          }
+          if (dst_ino == old_ino) {
+            rc = 0;
+            break;
+          }
+          InodeState* dst_st = dst_ino != 0 ? FindInodeLocked(dst_ino) : nullptr;
+          if (dst_st != nullptr) {
+            if (old_st->attr.type == FileType::kDir &&
+                dst_st->attr.type != FileType::kDir) {
+              rc = -ENOTDIR;
+              break;
+            }
+            if (old_st->attr.type != FileType::kDir &&
+                dst_st->attr.type == FileType::kDir) {
+              rc = -EISDIR;
+              break;
+            }
+            if (dst_st->attr.type == FileType::kDir &&
+                !dst_st->children.empty()) {
+              rc = -ENOTEMPTY;
+              break;
+            }
+          }
+
+          const uint64_t ts =
+              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+          const DirEntry moved{new_name, old_ino, old_st->attr.type};
+          op->children.erase(oit);
+          if (dst_st != nullptr) {
+            np->children.erase(nit);
+            if (dst_st->attr.type == FileType::kDir) {
+              dst_st->attr.nlink = 0;
+              if (np->attr.nlink > 2) --np->attr.nlink;
+            } else if (dst_st->attr.nlink > 0) {
+              --dst_st->attr.nlink;
+            }
+            ++dst_st->attr.version;
+            dst_st->attr.ctime_ns = ts;
+            if (dst_st->attr.nlink == 0 && dst_st->open_sessions.empty()) {
+              ReleaseInodeQuotaLocked(*dst_st);
+              BucketFor(dst_ino).inodes.erase(dst_ino);
+            }
+          }
+          np->children.emplace(new_name, moved);
+          if (old_st->attr.type == FileType::kDir && old_parent != new_parent) {
+            if (op->attr.nlink > 2) --op->attr.nlink;
+            ++np->attr.nlink;
+          }
+          old_st->parent_ino = new_parent;
+          ++old_st->attr.version;
+          old_st->attr.ctime_ns = ts;
+          ++op->attr.version;
+          op->attr.mtime_ns = ts;
+          op->attr.ctime_ns = ts;
+          if (np != op) {
+            ++np->attr.version;
+            np->attr.mtime_ns = ts;
+            np->attr.ctime_ns = ts;
+          }
+          rc = 0;
+          break;
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
+}
+
+void MemoryAsyncMeta::Link(Ino ino, Ino new_parent, const std::string& new_name,
+                           MetaAttrCb cb) {
+  DispatchOrHold(
+      OpType::kLink,
+      [this, ino, new_parent, new_name, cb](int forced_rc) {
+        if (!ValidChildName(new_name)) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+          return;
+        }
+        int rc = 0;
+        Attr out{};
+        {
+          MultiBucketLock<kInodeBuckets, InodeBucket> guard(
+              buckets_, {ino, new_parent});
+          InodeState* st = FindInodeLocked(ino);
+          InodeState* np = FindInodeLocked(new_parent);
+          if (st == nullptr || np == nullptr) {
+            rc = -ENOENT;
+          } else if (st->attr.type == FileType::kDir) {
+            rc = -EPERM;
+          } else if (np->attr.type != FileType::kDir) {
+            rc = -ENOTDIR;
+          } else if (np->children.find(new_name) != np->children.end()) {
+            rc = -EEXIST;
+          } else {
+            const uint64_t ts =
+                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            np->auto_created_root = false;
+            np->children.emplace(new_name,
+                                 DirEntry{new_name, ino, st->attr.type});
+            ++st->attr.nlink;
+            ++st->attr.version;
+            st->attr.ctime_ns = ts;
+            ++np->attr.version;
+            np->attr.mtime_ns = ts;
+            np->attr.ctime_ns = ts;
+            out = st->attr;
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, out);
+      },
+      [cb](int rc) { cb(rc, Attr{}); });
+}
+
+void MemoryAsyncMeta::Symlink(Ino parent, const std::string& name,
+                              const std::string& target, uint32_t uid,
+                              uint32_t gid, MetaAttrCb cb) {
+  DispatchOrHold(
+      OpType::kSymlink,
+      [this, parent, name, target, uid, gid, cb](int forced_rc) {
+        if (!ValidChildName(name)) {
+          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+          return;
+        }
+        const Ino child_ino = next_ino_.fetch_add(1, std::memory_order_relaxed);
+        int rc = 0;
+        Attr out{};
+        {
+          MultiBucketLock<kInodeBuckets, InodeBucket> guard(
+              buckets_, {parent, child_ino});
+          InodeState* p = FindInodeLocked(parent);
+          if (p == nullptr) {
+            rc = -ENOENT;
+          } else if (p->attr.type != FileType::kDir) {
+            rc = -ENOTDIR;
+          } else if (p->children.find(name) != p->children.end()) {
+            rc = -EEXIST;
+          } else {
+            p->auto_created_root = false;
+            const uint64_t ts =
+                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            InodeState st;
+            st.attr.ino = child_ino;
+            st.attr.type = FileType::kSymlink;
+            st.attr.length = target.size();
+            st.attr.mode = 0777U;
+            st.attr.uid = uid;
+            st.attr.gid = gid;
+            st.attr.nlink = 1;
+            st.attr.version = 1;
+            st.attr.atime_ns = ts;
+            st.attr.mtime_ns = ts;
+            st.attr.ctime_ns = ts;
+            st.parent_ino = parent;
+            st.symlink_target = target;
+            out = st.attr;
+            BucketFor(child_ino).inodes.emplace(child_ino, std::move(st));
+            p->children.emplace(name,
+                                DirEntry{name, child_ino, FileType::kSymlink});
+            ++p->attr.version;
+            p->attr.mtime_ns = ts;
+            p->attr.ctime_ns = ts;
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, out);
+      },
+      [cb](int rc) { cb(rc, Attr{}); });
+}
+
+void MemoryAsyncMeta::Readlink(Ino ino, MetaReadlinkCb cb) {
+  DispatchOrHold(
+      OpType::kReadlink,
+      [this, ino, cb](int forced_rc) {
+        int rc = 0;
+        std::string target;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else if (st->attr.type != FileType::kSymlink) {
+            rc = -EINVAL;
+          } else {
+            target = st->symlink_target;
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, target);
+      },
+      [cb](int rc) { cb(rc, ""); });
+}
+
+void MemoryAsyncMeta::Readdir(Ino dir, MetaReaddirCb cb) {
+  DispatchOrHold(
+      OpType::kReaddir,
+      [this, dir, cb](int forced_rc) {
+        int rc = 0;
+        std::vector<DirEntry> entries;
+        {
+          auto& b = BucketFor(dir);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(dir);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else if (st->attr.type != FileType::kDir) {
+            rc = -ENOTDIR;
+          } else {
+            st->auto_created_root = false;
+            entries.reserve(st->children.size());
+            for (const auto& [k, v] : st->children) {
+              entries.push_back(v);
+            }
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, entries);
+      },
+      [cb](int rc) { cb(rc, {}); });
+}
+
+void MemoryAsyncMeta::SetAttr(Ino ino, const SetAttrReq& req, MetaAttrCb cb) {
+  DispatchOrHold(
+      OpType::kSetAttr,
+      [this, ino, req, cb](int forced_rc) {
+        int rc = 0;
+        Attr out{};
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else {
+            const uint64_t ts =
+                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            if (req.has_mode) st->attr.mode = req.mode & 07777U;
+            if (req.has_uid) st->attr.uid = req.uid;
+            if (req.has_gid) st->attr.gid = req.gid;
+            if (req.has_size) {
+              const uint64_t old_size = st->attr.length;
+              if (req.size < old_size) {
+                AppendZeroSlicesLocked(st, req.size, old_size);
+              }
+              st->attr.length = req.size;
+            }
+            if (req.has_atime) st->attr.atime_ns = req.atime_ns;
+            if (req.has_mtime) {
+              st->attr.mtime_ns = req.mtime_ns;
+            } else if (req.has_size) {
+              st->attr.mtime_ns = ts;
+            }
+            st->attr.ctime_ns = ts;
+            ++st->attr.version;
+            out = st->attr;
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, out);
+      },
+      [cb](int rc) { cb(rc, Attr{}); });
+}
+
+void MemoryAsyncMeta::SetXattr(Ino ino, const std::string& name,
+                               const std::string& val, XattrFlags flags,
+                               MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kSetXattr,
+      [this, ino, name, val, flags, cb](int forced_rc) {
+        int rc = 0;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else {
+            auto it = st->xattrs.find(name);
+            if (flags == XattrFlags::kCreate && it != st->xattrs.end()) {
+              rc = -EEXIST;
+            } else if (flags == XattrFlags::kReplace && it == st->xattrs.end()) {
+              rc = -ENODATA;
+            } else {
+              st->xattrs[name] = val;
+              st->attr.ctime_ns =
+                  now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            }
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
+}
+
+void MemoryAsyncMeta::GetXattr(Ino ino, const std::string& name,
+                               MetaXattrGetCb cb) {
+  DispatchOrHold(
+      OpType::kGetXattr,
+      [this, ino, name, cb](int forced_rc) {
+        int rc = 0;
+        std::string val;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else {
+            auto it = st->xattrs.find(name);
+            if (it == st->xattrs.end()) {
+              rc = -ENODATA;
+            } else {
+              val = it->second;
+            }
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, val);
+      },
+      [cb](int rc) { cb(rc, ""); });
+}
+
+void MemoryAsyncMeta::RemoveXattr(Ino ino, const std::string& name,
+                                  MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kRemoveXattr,
+      [this, ino, name, cb](int forced_rc) {
+        int rc = 0;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else if (st->xattrs.erase(name) == 0) {
+            rc = -ENODATA;
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
+}
+
+void MemoryAsyncMeta::ListXattr(Ino ino, MetaXattrListCb cb) {
+  DispatchOrHold(
+      OpType::kListXattr,
+      [this, ino, cb](int forced_rc) {
+        int rc = 0;
+        std::vector<std::string> names;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else {
+            names.reserve(st->xattrs.size());
+            for (const auto& [k, _] : st->xattrs) {
+              names.push_back(k);
+            }
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc, names);
+      },
+      [cb](int rc) { cb(rc, {}); });
+}
+
+void MemoryAsyncMeta::OpenSession(Ino ino, uint64_t session_id, MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kOpenSession,
+      [this, ino, session_id, cb](int forced_rc) {
+        int rc = 0;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else {
+            st->open_sessions.insert(session_id);
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
+}
+
+void MemoryAsyncMeta::CloseSession(Ino ino, uint64_t session_id,
+                                   MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kCloseSession,
+      [this, ino, session_id, cb](int forced_rc) {
+        int rc = 0;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st != nullptr) {
+            st->open_sessions.erase(session_id);
+            if (st->attr.nlink == 0 && st->open_sessions.empty()) {
+              ReleaseInodeQuotaLocked(*st);
+              b.inodes.erase(ino);
+            }
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
 }
 
 }  // namespace sn

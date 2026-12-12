@@ -17,8 +17,11 @@
 #ifndef DINGOFS_CLIENT_SN_ASYNC_META_H_
 #define DINGOFS_CLIENT_SN_ASYNC_META_H_
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include "client/sn/types.h"
@@ -35,6 +38,34 @@ using MetaReadSliceCb = std::function<void(
     const std::vector<SliceId>& compacted_slices)>;
 using MetaWriteSliceCb =
     std::function<void(int rc, uint64_t chunk_version, uint64_t new_length)>;
+using MetaVoidCb = std::function<void(int rc)>;
+using MetaReadlinkCb = std::function<void(int rc, const std::string& target)>;
+using MetaReaddirCb =
+    std::function<void(int rc, const std::vector<DirEntry>& entries)>;
+using MetaXattrGetCb = std::function<void(int rc, const std::string& value)>;
+using MetaXattrListCb =
+    std::function<void(int rc, const std::vector<std::string>& names)>;
+
+// P1-7: Enforce POSIX permission checks using kernel-authenticated peer
+// credentials (uid, gid, supplementary groups) rather than client-claimed IDs.
+inline bool CheckPosixAccess(const Attr& attr, const PeerCred& cred,
+                             int access_mask) {
+  if (access_mask == 0 || cred.uid == 0) {
+    return true;
+  }
+  uint32_t perms = 0;
+  if (cred.uid == attr.uid) {
+    perms = (attr.mode >> 6) & 7U;
+  } else if (cred.gid == attr.gid ||
+             std::find(cred.groups.begin(), cred.groups.end(), attr.gid) !=
+                 cred.groups.end()) {
+    perms = (attr.mode >> 3) & 7U;
+  } else {
+    perms = attr.mode & 7U;
+  }
+  const uint32_t need = static_cast<uint32_t>(access_mask) & 7U;
+  return (perms & need) == need;
+}
 
 class IAsyncMeta {
  public:
@@ -55,6 +86,115 @@ class IAsyncMeta {
   virtual void SetAttrSize(Ino ino, uint64_t new_size, MetaAttrCb cb) = 0;
   virtual void Fallocate(Ino ino, FallocateMode mode, uint64_t off,
                          uint64_t len, MetaAttrCb cb) = 0;
+
+  // Extended POSIX namespace & session metadata (Phase 2).
+  virtual void Lookup(Ino parent, const std::string& name, MetaAttrCb cb) {
+    (void)parent;
+    (void)name;
+    cb(-ENOTSUP, Attr{});
+  }
+  virtual void Mkdir(Ino parent, const std::string& name, uint32_t mode,
+                     uint32_t uid, uint32_t gid, MetaAttrCb cb) {
+    (void)parent;
+    (void)name;
+    (void)mode;
+    (void)uid;
+    (void)gid;
+    cb(-ENOTSUP, Attr{});
+  }
+  virtual void CreateNode(Ino parent, const std::string& name, uint32_t mode,
+                          uint32_t uid, uint32_t gid, bool excl,
+                          MetaAttrCb cb) {
+    (void)parent;
+    (void)name;
+    (void)mode;
+    (void)uid;
+    (void)gid;
+    (void)excl;
+    cb(-ENOTSUP, Attr{});
+  }
+  virtual void Unlink(Ino parent, const std::string& name, MetaVoidCb cb) {
+    (void)parent;
+    (void)name;
+    cb(-ENOTSUP);
+  }
+  virtual void Rmdir(Ino parent, const std::string& name, MetaVoidCb cb) {
+    (void)parent;
+    (void)name;
+    cb(-ENOTSUP);
+  }
+  virtual void Rename(Ino old_parent, const std::string& old_name,
+                      Ino new_parent, const std::string& new_name,
+                      MetaVoidCb cb) {
+    (void)old_parent;
+    (void)old_name;
+    (void)new_parent;
+    (void)new_name;
+    cb(-ENOTSUP);
+  }
+  virtual void Link(Ino ino, Ino new_parent, const std::string& new_name,
+                    MetaAttrCb cb) {
+    (void)ino;
+    (void)new_parent;
+    (void)new_name;
+    cb(-ENOTSUP, Attr{});
+  }
+  virtual void Symlink(Ino parent, const std::string& name,
+                       const std::string& target, uint32_t uid, uint32_t gid,
+                       MetaAttrCb cb) {
+    (void)parent;
+    (void)name;
+    (void)target;
+    (void)uid;
+    (void)gid;
+    cb(-ENOTSUP, Attr{});
+  }
+  virtual void Readlink(Ino ino, MetaReadlinkCb cb) {
+    (void)ino;
+    cb(-ENOTSUP, "");
+  }
+  virtual void Readdir(Ino dir, MetaReaddirCb cb) {
+    (void)dir;
+    cb(-ENOTSUP, {});
+  }
+  virtual void SetAttr(Ino ino, const SetAttrReq& req, MetaAttrCb cb) {
+    (void)ino;
+    (void)req;
+    cb(-ENOTSUP, Attr{});
+  }
+  virtual void SetXattr(Ino ino, const std::string& name,
+                        const std::string& val, XattrFlags flags,
+                        MetaVoidCb cb) {
+    (void)ino;
+    (void)name;
+    (void)val;
+    (void)flags;
+    cb(-ENOTSUP);
+  }
+  virtual void GetXattr(Ino ino, const std::string& name, MetaXattrGetCb cb) {
+    (void)ino;
+    (void)name;
+    cb(-ENOTSUP, "");
+  }
+  virtual void RemoveXattr(Ino ino, const std::string& name, MetaVoidCb cb) {
+    (void)ino;
+    (void)name;
+    cb(-ENOTSUP);
+  }
+  virtual void ListXattr(Ino ino, MetaXattrListCb cb) {
+    (void)ino;
+    cb(-ENOTSUP, {});
+  }
+  virtual void OpenSession(Ino ino, uint64_t session_id, MetaVoidCb cb) {
+    (void)ino;
+    (void)session_id;
+    cb(0);
+  }
+  virtual void CloseSession(Ino ino, uint64_t session_id, MetaVoidCb cb) {
+    (void)ino;
+    (void)session_id;
+    cb(0);
+  }
 };
 
 }  // namespace sn

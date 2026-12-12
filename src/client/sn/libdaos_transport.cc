@@ -38,6 +38,7 @@ static_assert(kDerUnreach == DER_UNREACH, "DER_UNREACH constant mismatch");
 static_assert(kDerTimedout == DER_TIMEDOUT, "DER_TIMEDOUT constant mismatch");
 static_assert(kDerExcluded == DER_EXCLUDED, "DER_EXCLUDED constant mismatch");
 static_assert(kDerStale == DER_STALE, "DER_STALE constant mismatch");
+static_assert(kDerCsum == DER_CSUM, "DER_CSUM constant mismatch");
 
 namespace {
 

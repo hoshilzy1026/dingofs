@@ -37,7 +37,46 @@ set_target_properties(test_client_sn PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY ${TEST_EXECUTABLE_OUTPUT_PATH}
 )
 
+add_executable(test_client_sn_daemon
+  test_daemon_sdk.cc
+)
+target_compile_features(test_client_sn_daemon PRIVATE cxx_std_20)
+
+target_link_libraries(test_client_sn_daemon
+  PRIVATE
+  dingofs_sn_core
+  GTest::gtest
+  GTest::gtest_main
+  glog::glog
+  gflags::gflags
+)
+
+if(USE_TCMALLOC)
+  target_link_libraries(test_client_sn_daemon PRIVATE tcmalloc unwind)
+endif()
+
+set_target_properties(test_client_sn_daemon PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${TEST_EXECUTABLE_OUTPUT_PATH}
+)
+
 if(WITH_LIBDAOS)
+  add_executable(sn_sdk_live_bench
+    sn_sdk_live_bench.cc
+  )
+  target_compile_features(sn_sdk_live_bench PRIVATE cxx_std_20)
+  target_link_libraries(sn_sdk_live_bench
+    PRIVATE
+    dingofs_sn_core
+    glog::glog
+    gflags::gflags
+  )
+  if(USE_TCMALLOC)
+    target_link_libraries(sn_sdk_live_bench PRIVATE tcmalloc unwind)
+  endif()
+  set_target_properties(sn_sdk_live_bench PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${TEST_EXECUTABLE_OUTPUT_PATH}
+  )
+
   add_executable(sn_daos_live_bench
     sn_daos_live_bench.cc
   )
