@@ -21,6 +21,8 @@ set(DINGOFS_SN_SRCS
   shm_channel.cc
   sn_daemon.cc
   sn_sdk.cc
+  fuse_notify.cc
+  sn_fuse.cc
 )
 
 if(WITH_LIBDAOS)
@@ -44,4 +46,5 @@ target_link_libraries(dingofs_sn_core
   daos_accesser
   glog::glog
   gflags::gflags
+  ${FUSE3_LIBRARY}
 )

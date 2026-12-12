@@ -41,13 +41,21 @@ class SnDaemon {
  public:
   using InodeMutateHook =
       std::function<void(Ino ino, uint64_t off, uint64_t len)>;
+  using AsyncInodeMutateHook =
+      std::function<void(Ino ino, int64_t off, int64_t len,
+                         std::function<void()> on_ready)>;
+  using AsyncEntryMutateHook =
+      std::function<void(Ino parent, const std::string& name, Ino child_ino,
+                         bool is_delete, std::function<void()> on_ready)>;
 
   struct Config {
     std::string uds_path;
     std::string lock_path;
     std::string client_id{"sn-daemon"};
     uint32_t busy_spin_us{50};
-    InodeMutateHook on_inode_mutated;  // Hook for M2.2 FUSE Notify thread.
+    InodeMutateHook on_inode_mutated;
+    AsyncInodeMutateHook on_inode_mutated_async;
+    AsyncEntryMutateHook on_entry_mutated_async;
   };
 
   SnDaemon(Config cfg, ChunkEngine* engine, IAsyncMeta* meta);

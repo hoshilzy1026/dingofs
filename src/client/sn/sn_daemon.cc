@@ -379,6 +379,29 @@ struct SnDaemon::Impl {
     }
   }
 
+  void NotifyInodeAsync(Ino ino, int64_t off, int64_t len,
+                        std::function<void()> on_ready) {
+    if (cfg.on_inode_mutated && off >= 0 && len > 0) {
+      cfg.on_inode_mutated(ino, static_cast<uint64_t>(off),
+                           static_cast<uint64_t>(len));
+    }
+    if (cfg.on_inode_mutated_async) {
+      cfg.on_inode_mutated_async(ino, off, len, std::move(on_ready));
+      return;
+    }
+    on_ready();
+  }
+
+  void NotifyEntryAsync(Ino parent, const std::string& name, Ino child_ino,
+                        bool is_delete, std::function<void()> on_ready) {
+    if (cfg.on_entry_mutated_async) {
+      cfg.on_entry_mutated_async(parent, name, child_ino, is_delete,
+                                 std::move(on_ready));
+      return;
+    }
+    on_ready();
+  }
+
   void AddEpollFd(int fd, uint32_t events, EpollTag* tag) {
     struct epoll_event ev {};
     ev.events = events;
@@ -714,10 +737,17 @@ struct SnDaemon::Impl {
                   out_rc = -EIO;
                 }
                 if (out_rc == 0) {
-                  c->impl->NotifyMutated(c->ino, c->off, c->len);
+                  auto* raw_c = c.release();
+                  raw_c->impl->NotifyInodeAsync(
+                      raw_c->ino, static_cast<int64_t>(raw_c->off),
+                      static_cast<int64_t>(raw_c->len), [raw_c]() {
+                        std::unique_ptr<ZcWriteCtx> g(raw_c);
+                        g->impl->CompleteSimple(g->s, g->req_id, 0, g->ino,
+                                                g->len);
+                      });
+                  return;
                 }
-                c->impl->CompleteSimple(c->s, c->req_id, out_rc, c->ino,
-                                        out_rc == 0 ? c->len : 0);
+                c->impl->CompleteSimple(c->s, c->req_id, out_rc, c->ino, 0);
               },
               wctx);
         } else {
@@ -735,9 +765,14 @@ struct SnDaemon::Impl {
               wino, write_off, buf->data(), wlen, wf,
               [this, s, buf, req_id, wino, write_off, wlen](int rc) {
                 if (rc == 0) {
-                  NotifyMutated(wino, write_off, wlen);
+                  NotifyInodeAsync(wino, static_cast<int64_t>(write_off),
+                                   static_cast<int64_t>(wlen),
+                                   [this, s, req_id, wino, wlen]() {
+                                     CompleteSimple(s, req_id, 0, wino, wlen);
+                                   });
+                  return;
                 }
-                CompleteSimple(s, req_id, rc, wino, rc == 0 ? wlen : 0);
+                CompleteSimple(s, req_id, rc, wino, 0);
               });
         }
         return;
@@ -784,7 +819,12 @@ struct SnDaemon::Impl {
           engine->TruncateAsync(ino, new_len,
                                 [this, s, ino, new_len, req_id](int rc) {
                                   if (rc == 0) {
-                                    NotifyMutated(ino, new_len, 1);
+                                    NotifyInodeAsync(
+                                        ino, static_cast<int64_t>(new_len), 0,
+                                        [this, s, req_id, ino]() {
+                                          CompleteSimple(s, req_id, 0, ino);
+                                        });
+                                    return;
                                   }
                                   CompleteSimple(s, req_id, rc, ino);
                                 });
@@ -807,9 +847,18 @@ struct SnDaemon::Impl {
         const uint64_t len = sqe.aux64;
         const uint64_t req_id = sqe.req_id;
         engine->FallocateAsync(
-            ino, mode, off, len, [this, s, ino, off, len, req_id](int rc) {
+            ino, mode, off, len,
+            [this, s, ino, mode, off, len, req_id](int rc) {
               if (rc == 0) {
-                NotifyMutated(ino, off, len > 0 ? len : 1);
+                const int64_t nlen =
+                    (mode == FallocateMode::kCollapseRange)
+                        ? 0
+                        : static_cast<int64_t>(len > 0 ? len : 1);
+                NotifyInodeAsync(ino, static_cast<int64_t>(off), nlen,
+                                 [this, s, req_id, ino]() {
+                                   CompleteSimple(s, req_id, 0, ino);
+                                 });
+                return;
               }
               CompleteSimple(s, req_id, rc, ino);
             });
@@ -938,15 +987,15 @@ struct SnDaemon::Impl {
           }
           meta->CreateNode(
               parent, name, mode, s->cred.uid, s->cred.gid, excl,
-              [this, s, flags, req_id, pool_id, seg_off, out_cap](
+              [this, s, parent, name, flags, req_id, pool_id, seg_off, out_cap](
                   int crc, const Attr& attr) {
                 if (crc != 0) {
                   CompleteSimple(s, req_id, crc);
                   return;
                 }
                 meta->OpenSession(attr.ino, s->id,
-                                  [this, s, attr, flags, req_id, pool_id,
-                                   seg_off, out_cap](int orc) {
+                                  [this, s, parent, name, attr, flags, req_id,
+                                   pool_id, seg_off, out_cap](int orc) {
                                     if (orc != 0) {
                                       CompleteSimple(s, req_id, orc);
                                       return;
@@ -977,8 +1026,13 @@ struct SnDaemon::Impl {
                                         EncodeAttrWire(attr, out);
                                       }
                                     }
-                                    CompleteSimple(s, req_id, 0, attr.ino, 0,
-                                                   fd_num);
+                                    NotifyEntryAsync(
+                                        parent, name, attr.ino, false,
+                                        [this, s, req_id, ino = attr.ino,
+                                         fd_num]() {
+                                          CompleteSimple(s, req_id, 0, ino, 0,
+                                                         fd_num);
+                                        });
                                   });
               });
         });
@@ -1076,14 +1130,22 @@ struct SnDaemon::Impl {
             return;
           }
           meta->Mkdir(parent, name, mode, s->cred.uid, s->cred.gid,
-                      [this, s, req_id, pool_id, seg_off, out_cap](
-                          int rc, const Attr& attr) {
+                      [this, s, parent, name, req_id, pool_id, seg_off,
+                       out_cap](int rc, const Attr& attr) {
                         if (rc == 0 && out_cap >= sizeof(ShmAttrWire)) {
                           uint8_t* out = nullptr;
                           if (s->ResolveSlice(pool_id, seg_off,
                                               sizeof(ShmAttrWire), &out)) {
                             EncodeAttrWire(attr, out);
                           }
+                        }
+                        if (rc == 0) {
+                          NotifyEntryAsync(
+                              parent, name, attr.ino, false,
+                              [this, s, req_id, ino = attr.ino]() {
+                                CompleteSimple(s, req_id, 0, ino);
+                              });
+                          return;
                         }
                         CompleteSimple(s, req_id, rc, attr.ino);
                       });
@@ -1113,12 +1175,28 @@ struct SnDaemon::Impl {
           }
           if (op == ShmOp::kRmdir) {
             meta->Rmdir(parent, name,
-                        [this, s, req_id](int rc) {
+                        [this, s, parent, name, req_id](int rc) {
+                          if (rc == 0) {
+                            NotifyEntryAsync(
+                                parent, name, 0, false,
+                                [this, s, req_id]() {
+                                  CompleteSimple(s, req_id, 0);
+                                });
+                            return;
+                          }
                           CompleteSimple(s, req_id, rc);
                         });
           } else {
             meta->Unlink(parent, name,
-                         [this, s, req_id](int rc) {
+                         [this, s, parent, name, req_id](int rc) {
+                           if (rc == 0) {
+                             NotifyEntryAsync(
+                                 parent, name, 0, false,
+                                 [this, s, req_id]() {
+                                   CompleteSimple(s, req_id, 0);
+                                 });
+                             return;
+                           }
                            CompleteSimple(s, req_id, rc);
                          });
           }
@@ -1160,10 +1238,22 @@ struct SnDaemon::Impl {
               CompleteSimple(s, req_id, -EACCES);
               return;
             }
-            meta->Rename(old_p, old_name, new_p, new_name,
-                         [this, s, req_id](int rc) {
-                           CompleteSimple(s, req_id, rc);
-                         });
+            meta->Rename(
+                old_p, old_name, new_p, new_name,
+                [this, s, old_p, old_name, new_p, new_name, req_id](int rc) {
+                  if (rc == 0) {
+                    NotifyEntryAsync(
+                        old_p, old_name, 0, false,
+                        [this, s, new_p, new_name, req_id]() {
+                          NotifyEntryAsync(new_p, new_name, 0, false,
+                                           [this, s, req_id]() {
+                                             CompleteSimple(s, req_id, 0);
+                                           });
+                        });
+                    return;
+                  }
+                  CompleteSimple(s, req_id, rc);
+                });
           });
         });
         return;
@@ -1193,14 +1283,22 @@ struct SnDaemon::Impl {
             return;
           }
           meta->Link(ino, new_p, new_name,
-                     [this, s, req_id, pool_id, seg_off, out_cap](
-                         int rc, const Attr& attr) {
+                     [this, s, new_p, new_name, req_id, pool_id, seg_off,
+                      out_cap](int rc, const Attr& attr) {
                        if (rc == 0 && out_cap >= sizeof(ShmAttrWire)) {
                          uint8_t* out = nullptr;
                          if (s->ResolveSlice(pool_id, seg_off,
                                              sizeof(ShmAttrWire), &out)) {
                            EncodeAttrWire(attr, out);
                          }
+                       }
+                       if (rc == 0) {
+                         NotifyEntryAsync(
+                             new_p, new_name, attr.ino, false,
+                             [this, s, req_id, cino = attr.ino]() {
+                               CompleteSimple(s, req_id, 0, cino);
+                             });
+                         return;
                        }
                        CompleteSimple(s, req_id, rc, attr.ino);
                      });
@@ -1234,18 +1332,26 @@ struct SnDaemon::Impl {
             CompleteSimple(s, req_id, -EACCES);
             return;
           }
-          meta->Symlink(parent, name, target, s->cred.uid, s->cred.gid,
-                        [this, s, req_id, pool_id, seg_off, out_cap](
-                            int rc, const Attr& attr) {
-                          if (rc == 0 && out_cap >= sizeof(ShmAttrWire)) {
-                            uint8_t* out = nullptr;
-                            if (s->ResolveSlice(pool_id, seg_off,
-                                                sizeof(ShmAttrWire), &out)) {
-                              EncodeAttrWire(attr, out);
-                            }
-                          }
-                          CompleteSimple(s, req_id, rc, attr.ino);
-                        });
+          meta->Symlink(
+              parent, name, target, s->cred.uid, s->cred.gid,
+              [this, s, parent, name, req_id, pool_id, seg_off, out_cap](
+                  int rc, const Attr& attr) {
+                if (rc == 0 && out_cap >= sizeof(ShmAttrWire)) {
+                  uint8_t* out = nullptr;
+                  if (s->ResolveSlice(pool_id, seg_off, sizeof(ShmAttrWire),
+                                      &out)) {
+                    EncodeAttrWire(attr, out);
+                  }
+                }
+                if (rc == 0) {
+                  NotifyEntryAsync(parent, name, attr.ino, false,
+                                   [this, s, req_id, cino = attr.ino]() {
+                                     CompleteSimple(s, req_id, 0, cino);
+                                   });
+                  return;
+                }
+                CompleteSimple(s, req_id, rc, attr.ino);
+              });
         });
         return;
       }
@@ -1398,47 +1504,55 @@ struct SnDaemon::Impl {
             }
           }
           auto finish_meta = [this, s, ino, req, req_id, pool_id, seg_off]() {
+            const int64_t n_off = req.has_size ? static_cast<int64_t>(req.size) : -1;
             SetAttrReq r2 = req;
             if (r2.has_size && !r2.has_mode && !r2.has_uid && !r2.has_gid &&
                 !r2.has_atime && !r2.has_mtime) {
-              meta->GetAttr(ino, [this, s, ino, req_id, pool_id, seg_off](
-                                     int rc, const Attr& out_a) {
-                if (rc == 0) {
-                  uint8_t* out = nullptr;
-                  if (s->ResolveSlice(pool_id, seg_off, sizeof(ShmAttrWire),
-                                      &out)) {
-                    EncodeAttrWire(out_a, out);
-                  }
-                }
-                CompleteSimple(s, req_id, rc, ino,
-                               rc == 0 ? sizeof(ShmAttrWire) : 0);
-              });
+              meta->GetAttr(
+                  ino, [this, s, ino, req_id, pool_id, seg_off, n_off](
+                           int rc, const Attr& out_a) {
+                    if (rc == 0) {
+                      uint8_t* out = nullptr;
+                      if (s->ResolveSlice(pool_id, seg_off, sizeof(ShmAttrWire),
+                                          &out)) {
+                        EncodeAttrWire(out_a, out);
+                      }
+                      NotifyInodeAsync(ino, n_off, 0, [this, s, req_id, ino]() {
+                        CompleteSimple(s, req_id, 0, ino, sizeof(ShmAttrWire));
+                      });
+                      return;
+                    }
+                    CompleteSimple(s, req_id, rc, ino, 0);
+                  });
               return;
             }
             r2.has_size = false;
-            meta->SetAttr(ino, r2,
-                          [this, s, ino, req_id, pool_id, seg_off](
-                              int rc, const Attr& out_a) {
-                            if (rc == 0) {
-                              uint8_t* out = nullptr;
-                              if (s->ResolveSlice(pool_id, seg_off,
-                                                  sizeof(ShmAttrWire), &out)) {
-                                EncodeAttrWire(out_a, out);
-                              }
-                            }
-                            CompleteSimple(s, req_id, rc, ino,
-                                           rc == 0 ? sizeof(ShmAttrWire) : 0);
-                          });
+            meta->SetAttr(
+                ino, r2,
+                [this, s, ino, req_id, pool_id, seg_off, n_off](
+                    int rc, const Attr& out_a) {
+                  if (rc == 0) {
+                    uint8_t* out = nullptr;
+                    if (s->ResolveSlice(pool_id, seg_off, sizeof(ShmAttrWire),
+                                        &out)) {
+                      EncodeAttrWire(out_a, out);
+                    }
+                    NotifyInodeAsync(ino, n_off, 0, [this, s, req_id, ino]() {
+                      CompleteSimple(s, req_id, 0, ino, sizeof(ShmAttrWire));
+                    });
+                    return;
+                  }
+                  CompleteSimple(s, req_id, rc, ino, 0);
+                });
           };
           if (req.has_size) {
             engine->TruncateAsync(ino, req.size,
-                                  [this, s, ino, req_id, new_len = req.size,
+                                  [this, s, ino, req_id,
                                    finish_meta](int trc) {
                                     if (trc != 0) {
                                       CompleteSimple(s, req_id, trc, ino);
                                       return;
                                     }
-                                    NotifyMutated(ino, new_len, 1);
                                     finish_meta();
                                   });
           } else {
