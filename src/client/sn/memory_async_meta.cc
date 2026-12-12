@@ -1614,6 +1614,27 @@ void MemoryAsyncMeta::OpenSession(Ino ino, uint64_t session_id, MetaVoidCb cb) {
       cb);
 }
 
+void MemoryAsyncMeta::ReattachOpenSession(Ino ino, uint64_t session_id,
+                                          MetaVoidCb cb) {
+  DispatchOrHold(
+      OpType::kOpenSession,
+      [this, ino, session_id, cb](int forced_rc) {
+        int rc = 0;
+        {
+          auto& b = BucketFor(ino);
+          std::lock_guard<std::mutex> lock(b.mu);
+          InodeState* st = FindInodeLocked(ino);
+          if (st == nullptr) {
+            rc = -ENOENT;
+          } else {
+            st->open_sessions.insert(session_id);
+          }
+        }
+        cb(forced_rc != 0 ? forced_rc : rc);
+      },
+      cb);
+}
+
 void MemoryAsyncMeta::CloseSession(Ino ino, uint64_t session_id,
                                    MetaVoidCb cb) {
   DispatchOrHold(

@@ -19,6 +19,8 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -26,13 +28,18 @@
 #include <cstdlib>
 #include <latch>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "client/sn/chunk_engine.h"
 #include "client/sn/daemon_lock.h"
+#include "client/sn/dingo_mds_async_adapter.h"
+#include "client/sn/mds_lease.h"
 #include "client/sn/memory_async_meta.h"
 #include "client/sn/mock_daos_transport.h"
+#include "client/sn/slice_journal.h"
 #include "client/sn/sn_daemon.h"
 #include "client/sn/sn_fuse.h"
 #include "client/sn/sn_runtime.h"
@@ -43,6 +50,25 @@
 #endif
 
 DEFINE_string(backend, "mock", "Storage backend: mock | daos");
+DEFINE_string(mock_data_dir, "",
+              "Optional directory to persist MockDaosTransport blocks across restarts");
+DEFINE_string(meta, "mock", "Metadata backend: mock | mds");
+DEFINE_string(mds_addrs, "", "Comma-separated MDS host:port list (--meta=mds)");
+DEFINE_string(fs_name, "", "Filesystem name (--meta=mds)");
+DEFINE_uint32(fs_id, 0, "Optional filesystem ID (0 = auto-resolve via MDS)");
+DEFINE_uint64(mds_offline_period_ms, 30000,
+              "MDS mds_heartbeat_client_offline_period_ms");
+DEFINE_uint64(self_fence_ms, 20000, "E4/E5 client self-fence lease threshold");
+DEFINE_uint64(lease_safety_margin_ms, 5000,
+              "E5 minimum margin below MDS offline period");
+DEFINE_uint64(heartbeat_interval_ms, 5000, "Client heartbeat interval in ms");
+DEFINE_bool(enable_journal, false,
+            "Enable persistent Layer-2 slice journal and startup reconcile");
+DEFINE_bool(reconcile_on_start, true,
+            "Run D3 self-restart quiet-period reconcile at startup");
+DEFINE_uint64(reconcile_quiet_period_ms, 2000,
+              "D3 quiet period between self-reconcile passes in ms");
+
 DEFINE_string(pool, "tank", "DAOS pool label or UUID");
 DEFINE_string(cont, "", "DAOS container label or UUID (required when backend=daos)");
 DEFINE_uint32(obj_shards, 1024, "DAOS object shard count");
@@ -83,6 +109,57 @@ bool WriteReadyFile(const std::string& path) {
   return ::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
+std::string TrimWhitespace(const std::string& in) {
+  size_t b = 0;
+  while (b < in.size() && std::isspace(static_cast<unsigned char>(in[b]))) ++b;
+  size_t e = in.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(in[e - 1]))) --e;
+  return in.substr(b, e - b);
+}
+
+std::vector<std::string> SplitAddrs(const std::string& raw) {
+  std::vector<std::string> out;
+  std::stringstream ss(raw);
+  std::string item;
+  while (std::getline(ss, item, ',')) {
+    std::string trimmed = TrimWhitespace(item);
+    if (!trimmed.empty()) out.push_back(std::move(trimmed));
+  }
+  return out;
+}
+
+uint64_t WallNowMs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
+std::string DeterministicUuid36(const std::string& seed) {
+  auto fnv = [&](uint64_t h) {
+    for (unsigned char ch : seed) {
+      h ^= ch;
+      h *= 0x100000001b3ULL;
+    }
+    return h;
+  };
+  const uint64_t a = fnv(0xcbf29ce484222325ULL);
+  const uint64_t b = fnv(0x84222325cbf29ce4ULL ^ a);
+  char buf[40];
+  std::snprintf(buf, sizeof(buf),
+                "%08x-%04x-4%03x-8%03x-%012llx",
+                static_cast<unsigned>((a >> 32) & 0xffffffffU),
+                static_cast<unsigned>((a >> 16) & 0xffffU),
+                static_cast<unsigned>(a & 0x0fffU),
+                static_cast<unsigned>((b >> 48) & 0x0fffU),
+                static_cast<unsigned long long>(b & 0xffffffffffffULL));
+  return std::string(buf, 36);
+}
+
+std::string EffectiveMdsClientId(const std::string& cid) {
+  return (cid.size() == 36) ? cid : DeterministicUuid36(cid);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -99,16 +176,33 @@ int main(int argc, char** argv) {
 
   using namespace dingofs::client::sn;
 
-  std::unique_ptr<MockDaosTransport> mock_tr;
-#ifdef DINGOFS_SN_WITH_LIBDAOS
-  std::unique_ptr<LibdaosTransport> daos_tr;
-#endif
-  IDaosTransport* transport = nullptr;
+  if (FLAGS_meta != "mock" && FLAGS_meta != "mds") {
+    std::fprintf(stderr, "Unsupported --meta=%s (expected mock | mds)\n",
+                 FLAGS_meta.c_str());
+    return 1;
+  }
+
+  // D5: Acquire persistent client_id flock before connecting to MDS or DAOS.
+  DaemonLock daemon_lock;
+  if (!FLAGS_lock_path.empty()) {
+    const int lrc = daemon_lock.Acquire(FLAGS_lock_path);
+    if (lrc != 0) {
+      std::fprintf(stderr, "Failed to acquire daemon lock %s (rc=%d)\n",
+                   FLAGS_lock_path.c_str(), lrc);
+      return 1;
+    }
+  }
+
+  const std::string effective_client_id =
+      (FLAGS_meta == "mds") ? EffectiveMdsClientId(FLAGS_client_id)
+                            : FLAGS_client_id;
+  const std::string self_owner_id =
+      effective_client_id + ":pid-" + std::to_string(::getpid());
 
   dingofs::blockaccess::DaosOptions dopt;
   dopt.pool = FLAGS_pool;
   dopt.container = FLAGS_cont;
-  dopt.fs_id = 1;
+  dopt.fs_id = (FLAGS_fs_id != 0) ? FLAGS_fs_id : 1;
   dopt.obj_shards = FLAGS_obj_shards;
   dopt.dkey_buckets = 64;
   dopt.rp_oclass = "RP_2G1";
@@ -116,20 +210,128 @@ int main(int argc, char** argv) {
   dopt.ec_cell_sz = FLAGS_ec_cell_sz;
   dopt.full_stripe_bytes = FLAGS_full_stripe_bytes;
 
+  uint64_t chunk_size_bytes = FLAGS_chunk_size_mb * 1024ULL * 1024ULL;
+  uint32_t block_size_bytes = FLAGS_block_size_kb * 1024U;
+
+  std::unique_ptr<MemoryAsyncMeta> mock_meta;
+  std::unique_ptr<DingoMdsAsyncAdapter> mds_meta;
+  IAsyncMeta* meta = nullptr;
+  std::atomic<SliceJournalManager*> journal_mgr_ptr{nullptr};
+  std::atomic<DingoMdsAsyncAdapter*> mds_self_ptr{nullptr};
+
+  if (FLAGS_meta == "mds") {
+    const auto addrs = SplitAddrs(FLAGS_mds_addrs);
+    if (addrs.empty() || FLAGS_fs_name.empty()) {
+      std::fprintf(stderr,
+                   "--mds_addrs and --fs_name are required when --meta=mds\n");
+      return 1;
+    }
+
+    MdsLeaseMonitor::Config lcfg;
+    lcfg.mds_offline_period_ms = FLAGS_mds_offline_period_ms;
+    lcfg.self_fence_ms = FLAGS_self_fence_ms;
+    lcfg.safety_margin_ms = FLAGS_lease_safety_margin_ms;
+    lcfg.heartbeat_interval_ms = FLAGS_heartbeat_interval_ms;
+    if (!lcfg.Validate()) {
+      std::fprintf(stderr,
+                   "E5 lease self-check failed: mds_offline_period_ms=%llu "
+                   "self_fence_ms=%llu safety_margin_ms=%llu "
+                   "heartbeat_interval_ms=%llu\n",
+                   static_cast<unsigned long long>(lcfg.mds_offline_period_ms),
+                   static_cast<unsigned long long>(lcfg.self_fence_ms),
+                   static_cast<unsigned long long>(lcfg.safety_margin_ms),
+                   static_cast<unsigned long long>(lcfg.heartbeat_interval_ms));
+      return 1;
+    }
+
+    DingoMdsAsyncAdapter::Config mcfg;
+    mcfg.mds_addrs = addrs;
+    mcfg.fs_id = FLAGS_fs_id;
+    mcfg.fs_name = FLAGS_fs_name;
+    mcfg.client_id = effective_client_id;
+    mcfg.mountpoint = FLAGS_mountpoint.empty() ? "/sn" : FLAGS_mountpoint;
+    mcfg.mds_offline_period_ms = FLAGS_mds_offline_period_ms;
+    mcfg.self_fence_ms = FLAGS_self_fence_ms;
+    mcfg.safety_margin_ms = FLAGS_lease_safety_margin_ms;
+    mcfg.heartbeat_interval_ms = FLAGS_heartbeat_interval_ms;
+    mcfg.on_recover_check_taken_over = [&journal_mgr_ptr,
+                                        &self_owner_id]() -> bool {
+      auto* jm = journal_mgr_ptr.load(std::memory_order_acquire);
+      return jm != nullptr && jm->WasTakenOverByPeer(self_owner_id);
+    };
+    mcfg.on_recover_alloc_fresh_range = [&journal_mgr_ptr,
+                                         &mds_self_ptr]() -> int {
+      auto* jm = journal_mgr_ptr.load(std::memory_order_acquire);
+      auto* m = mds_self_ptr.load(std::memory_order_acquire);
+      if (jm == nullptr || m == nullptr) return 0;
+      SliceId base = 0;
+      int rc = m->AllocSliceIdWithBypassForRecovery(1024, &base);
+      if (rc == 0) {
+        rc = jm->OpenNewRange(base, base + 1024);
+      }
+      return rc;
+    };
+
+    mds_meta = std::make_unique<DingoMdsAsyncAdapter>(mcfg);
+    mds_self_ptr.store(mds_meta.get(), std::memory_order_release);
+    if (mds_meta->Init() != 0) {
+      std::fprintf(stderr, "DingoMdsAsyncAdapter::Init failed\n");
+      return 1;
+    }
+    dingofs::pb::mds::FsInfo fs_info;
+    if (mds_meta->GetFsInfo(&fs_info) == 0) {
+      if (fs_info.fs_id() != 0) dopt.fs_id = fs_info.fs_id();
+      if (fs_info.chunk_size() > 0) chunk_size_bytes = fs_info.chunk_size();
+      if (fs_info.block_size() > 0) {
+        block_size_bytes = static_cast<uint32_t>(fs_info.block_size());
+      }
+    }
+    const int mrc = mds_meta->MountFs();
+    if (mrc != 0 && mrc != -EEXIST) {
+      std::fprintf(stderr, "DingoMdsAsyncAdapter::MountFs failed: %d\n", mrc);
+      mds_meta->Stop();
+      return 1;
+    }
+    if (mrc == -EEXIST) {
+      LOG(WARNING) << "MountFs returned -EEXIST; reusing existing client_id "
+                      "mountpoint="
+                   << effective_client_id;
+    }
+    meta = mds_meta.get();
+  }
+
   std::string layout_err;
   if (!dingofs::blockaccess::NormalizeAndValidateDaosLayout(&dopt,
                                                             &layout_err)) {
     std::fprintf(stderr, "Invalid DAOS layout: %s\n", layout_err.c_str());
+    if (mds_meta) {
+      mds_meta->UmountFs();
+      mds_meta->Stop();
+    }
     return 1;
   }
+
+  std::unique_ptr<MockDaosTransport> mock_tr;
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+  std::unique_ptr<LibdaosTransport> daos_tr;
+#endif
+  IDaosTransport* transport = nullptr;
 
   if (FLAGS_backend == "daos") {
 #ifndef DINGOFS_SN_WITH_LIBDAOS
     std::fprintf(stderr, "Binary built without WITH_LIBDAOS\n");
+    if (mds_meta) {
+      mds_meta->UmountFs();
+      mds_meta->Stop();
+    }
     return 1;
 #else
     if (FLAGS_cont.empty()) {
       std::fprintf(stderr, "--cont is required when --backend=daos\n");
+      if (mds_meta) {
+        mds_meta->UmountFs();
+        mds_meta->Stop();
+      }
       return 1;
     }
     LibdaosTransport::Config tcfg;
@@ -138,12 +340,16 @@ int main(int argc, char** argv) {
     daos_tr = std::make_unique<LibdaosTransport>(tcfg);
     if (daos_tr->Init() != 0) {
       std::fprintf(stderr, "LibdaosTransport::Init failed\n");
+      if (mds_meta) {
+        mds_meta->UmountFs();
+        mds_meta->Stop();
+      }
       return 1;
     }
     transport = daos_tr.get();
 #endif
   } else {
-    mock_tr = std::make_unique<MockDaosTransport>();
+    mock_tr = std::make_unique<MockDaosTransport>(FLAGS_mock_data_dir);
     transport = mock_tr.get();
   }
 
@@ -161,14 +367,21 @@ int main(int argc, char** argv) {
   SnRuntime runtime(rcfg, transport);
   if (runtime.Start() != 0) {
     std::fprintf(stderr, "SnRuntime::Start failed\n");
+    if (mds_meta) {
+      mds_meta->UmountFs();
+      mds_meta->Stop();
+    }
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+    if (daos_tr) daos_tr->Close();
+#endif
     return 1;
   }
 
-  MemoryAsyncMeta::Config mcfg;
-  mcfg.chunk_size = FLAGS_chunk_size_mb * 1024ULL * 1024ULL;
-  mcfg.compacted_ttl_ms = 180000;
-  MemoryAsyncMeta meta(mcfg);
-  {
+  if (FLAGS_meta == "mock") {
+    MemoryAsyncMeta::Config mcfg;
+    mcfg.chunk_size = chunk_size_bytes;
+    mcfg.compacted_ttl_ms = 180000;
+    mock_meta = std::make_unique<MemoryAsyncMeta>(mcfg);
     const uint32_t rmode =
         static_cast<uint32_t>(std::strtoul(FLAGS_root_mode.c_str(), nullptr, 0)) &
         07777U;
@@ -176,29 +389,102 @@ int main(int argc, char** argv) {
     root_req.has_mode = true;
     root_req.mode = rmode;
     std::latch l(1);
-    meta.SetAttr(kRootIno, root_req, [&](int, const Attr&) { l.count_down(); });
+    mock_meta->SetAttr(kRootIno, root_req,
+                       [&](int, const Attr&) { l.count_down(); });
     l.wait();
+    meta = mock_meta.get();
   }
 
   ChunkEngine::Config ecfg;
   ecfg.daos_opts = dopt;
-  ecfg.chunk_size = FLAGS_chunk_size_mb * 1024ULL * 1024ULL;
-  ecfg.block_size = FLAGS_block_size_kb * 1024U;
+  ecfg.chunk_size = chunk_size_bytes;
+  ecfg.block_size = block_size_bytes;
   ecfg.direct_write_threshold = 256U * 1024U;
   ecfg.max_inflight_writes_per_chunk = 512;
 
-  ChunkEngine engine(ecfg, &runtime, &meta);
+  ChunkEngine engine(ecfg, &runtime, meta);
   if (engine.Init() != 0) {
     std::fprintf(stderr, "ChunkEngine::Init failed\n");
     runtime.Stop();
+    if (mds_meta) {
+      mds_meta->UmountFs();
+      mds_meta->Stop();
+    }
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+    if (daos_tr) daos_tr->Close();
+#endif
     return 1;
+  }
+  if (mds_meta) {
+    mds_meta->AttachChunkEngine(&engine);
+  }
+
+  std::unique_ptr<MockJournalStore> mock_journal;
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+  std::unique_ptr<LibdaosJournalStore> daos_journal;
+#endif
+  IJournalStore* journal_store = nullptr;
+  std::unique_ptr<SliceJournalManager> journal_mgr;
+
+  if (FLAGS_enable_journal) {
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+    if (FLAGS_backend == "daos") {
+      LibdaosJournalStore::Config jcfg;
+      jcfg.coh = daos_tr->ContainerHandle();
+      jcfg.fs_id = dopt.fs_id;
+      jcfg.rp_oclass = dopt.rp_oclass;
+      jcfg.otype = "DAOS_OT_MULTI_HASHED";
+      daos_journal = std::make_unique<LibdaosJournalStore>(jcfg);
+      if (daos_journal->Init() != 0) {
+        std::fprintf(stderr, "LibdaosJournalStore::Init failed\n");
+        engine.Stop();
+        runtime.Stop();
+        if (mds_meta) {
+          mds_meta->UmountFs();
+          mds_meta->Stop();
+        }
+        daos_tr->Close();
+        return 1;
+      }
+      journal_store = daos_journal.get();
+    } else
+#endif
+    {
+      mock_journal = std::make_unique<MockJournalStore>();
+      journal_store = mock_journal.get();
+    }
+
+    journal_mgr = std::make_unique<SliceJournalManager>(effective_client_id,
+                                                        journal_store);
+    journal_mgr_ptr.store(journal_mgr.get(), std::memory_order_release);
+
+    if (FLAGS_reconcile_on_start) {
+      JournalReconciler::Config jrcfg;
+      jrcfg.chunk_size = ecfg.chunk_size;
+      jrcfg.block_size = ecfg.block_size;
+      jrcfg.quiet_period_ms = FLAGS_reconcile_quiet_period_ms;
+      JournalReconciler reconciler(
+          jrcfg, journal_store, meta,
+          MakeTransportPunchSliceFn(&runtime, transport, dopt, ecfg.chunk_size,
+                                    ecfg.block_size));
+      JournalStats jstats;
+      const int rrc = reconciler.ReconcileSelfRestart(
+          effective_client_id, self_owner_id, WallNowMs(), &jstats);
+      if (rrc != 0) {
+        LOG(WARNING) << "Startup ReconcileSelfRestart returned rc=" << rrc;
+      } else {
+        LOG(INFO) << "Startup ReconcileSelfRestart complete punched="
+                  << jstats.slices_punched
+                  << " closed_ranges=" << jstats.ranges_closed;
+      }
+    }
   }
 
   std::unique_ptr<SnFuseServer> fuse;
   SnDaemon::Config dcfg;
   dcfg.uds_path = FLAGS_uds_path;
-  dcfg.lock_path = FLAGS_lock_path;
-  dcfg.client_id = FLAGS_client_id;
+  dcfg.lock_path.clear();  // DaemonLock already held by main()
+  dcfg.client_id = effective_client_id;
   dcfg.busy_spin_us = 100;
 
   if (!FLAGS_mountpoint.empty()) {
@@ -211,24 +497,46 @@ int main(int argc, char** argv) {
     fcfg.enable_keep_cache = FLAGS_keep_cache;
     fcfg.enable_direct_io = FLAGS_direct_io;
     fcfg.notify_cqe_timeout_ms = FLAGS_notify_timeout_ms;
-    fuse = std::make_unique<SnFuseServer>(fcfg, &engine, &meta);
+    fuse = std::make_unique<SnFuseServer>(fcfg, &engine, meta);
     const int frc = fuse->Start();
     if (frc != 0) {
       std::fprintf(stderr, "SnFuseServer::Start failed: %d\n", frc);
       engine.Stop();
+      journal_mgr_ptr.store(nullptr, std::memory_order_release);
+      if (mds_meta) {
+        mds_meta->UmountFs();
+        mds_meta->Stop();
+      }
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+      if (daos_journal) daos_journal->Close();
+#endif
       runtime.Stop();
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+      if (daos_tr) daos_tr->Close();
+#endif
       return 1;
     }
     dcfg.on_inode_mutated_async = fuse->MakeDaemonInodeMutateHook();
     dcfg.on_entry_mutated_async = fuse->MakeDaemonEntryMutateHook();
   }
 
-  SnDaemon daemon(dcfg, &engine, &meta);
+  SnDaemon daemon(dcfg, &engine, meta);
   if (daemon.Start() != 0) {
     std::fprintf(stderr, "SnDaemon::Start failed\n");
     if (fuse) fuse->Stop();
     engine.Stop();
+    journal_mgr_ptr.store(nullptr, std::memory_order_release);
+    if (mds_meta) {
+      mds_meta->UmountFs();
+      mds_meta->Stop();
+    }
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+    if (daos_journal) daos_journal->Close();
+#endif
     runtime.Stop();
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+    if (daos_tr) daos_tr->Close();
+#endif
     return 1;
   }
 
@@ -243,9 +551,18 @@ int main(int argc, char** argv) {
   daemon.Stop();
   if (fuse) fuse->Stop();
   engine.Stop();
+  journal_mgr_ptr.store(nullptr, std::memory_order_release);
+  if (mds_meta) {
+    mds_meta->UmountFs();
+    mds_meta->Stop();
+  }
+#ifdef DINGOFS_SN_WITH_LIBDAOS
+  if (daos_journal) daos_journal->Close();
+#endif
   runtime.Stop();
 #ifdef DINGOFS_SN_WITH_LIBDAOS
   if (daos_tr) daos_tr->Close();
 #endif
+  daemon_lock.Release();
   return 0;
 }

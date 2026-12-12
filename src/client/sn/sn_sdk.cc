@@ -126,6 +126,7 @@ struct SnSdkClient::Impl {
     Ino ino{0};
     uint16_t sq_flags{0};
     bool dead{false};
+    uint64_t mds_session_token{0};
   };
 
   struct WaitState {
@@ -584,7 +585,8 @@ struct SnSdkClient::Impl {
       Sqe sqe{};
       sqe.op = static_cast<uint16_t>(ShmOp::kOpen);
       sqe.ino = kv.second.ino;
-      sqe.flags = kv.second.sq_flags;
+      sqe.flags = static_cast<uint16_t>(kv.second.sq_flags | kSqFlagReopen);
+      sqe.aux64 = kv.second.mds_session_token;
       Cqe cqe{};
       const int orc = EnqueueAndWaitRaw(sqe, &cqe);
       std::lock_guard<std::mutex> flk(fd_mu);
@@ -592,6 +594,7 @@ struct SnSdkClient::Impl {
       if (it != open_fds.end()) {
         if (orc == 0 && cqe.status == 0) {
           it->second.daemon_fd = cqe.fd;
+          it->second.mds_session_token = cqe.val64;
         } else {
           it->second.dead = true;
         }
@@ -996,7 +999,8 @@ int SnSdkClient::Create(Ino parent, const std::string& name, uint32_t mode,
     std::lock_guard<std::mutex> flk(impl_->fd_mu);
     const uint32_t cfd = impl_->next_client_fd++;
     impl_->open_fds.emplace(
-        cfd, Impl::OpenFdEntry{cfd, cqe.fd, cqe.ino, sq_flags, false});
+        cfd, Impl::OpenFdEntry{cfd, cqe.fd, cqe.ino, sq_flags, false,
+                               cqe.val64});
     *out_fd = cfd;
   }
   return rc;
@@ -1019,7 +1023,8 @@ int SnSdkClient::Open(Ino ino, int posix_flags, uint32_t* out_fd) {
     std::lock_guard<std::mutex> flk(impl_->fd_mu);
     const uint32_t cfd = impl_->next_client_fd++;
     impl_->open_fds.emplace(
-        cfd, Impl::OpenFdEntry{cfd, cqe.fd, ino, sq_flags, false});
+        cfd, Impl::OpenFdEntry{cfd, cqe.fd, ino, sq_flags, false,
+                               cqe.val64});
     *out_fd = cfd;
   }
   return rc;

@@ -507,12 +507,20 @@ int LibdaosJournalStore::AcquireOwnerLock(const std::string& client_id,
 
     std::string raw;
     rc = FetchSingleValue(th, client_id, kOwnerAkey, &raw);
+    if (rc == -DER_TX_RESTART) {
+      (void)daos_tx_close(th, nullptr);
+      ++restarts;
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(250U * (1U + (i & 7U))));
+      continue;
+    }
     OwnerLockRecord cur;
     bool present = false;
     if (rc == 0) {
       present = DecodeOwnerLock(raw, &cur);
     } else if (rc != -ENOENT) {
       (void)daos_tx_close(th, nullptr);
+      if (out_tx_restarts != nullptr) *out_tx_restarts += restarts;
       return rc;
     }
 
@@ -536,6 +544,8 @@ int LibdaosJournalStore::AcquireOwnerLock(const std::string& client_id,
 
     if (rc == -DER_TX_RESTART) {
       ++restarts;
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(250U * (1U + (i & 7U))));
       continue;
     }
     if (rc != 0) {
@@ -561,6 +571,12 @@ int LibdaosJournalStore::RenewOwnerLock(const std::string& client_id,
     if (rc != 0) return rc;
     std::string raw;
     rc = FetchSingleValue(th, client_id, kOwnerAkey, &raw);
+    if (rc == -DER_TX_RESTART) {
+      (void)daos_tx_close(th, nullptr);
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(250U * (1U + (i & 7U))));
+      continue;
+    }
     OwnerLockRecord cur;
     if (rc != 0 || !DecodeOwnerLock(raw, &cur)) {
       (void)daos_tx_close(th, nullptr);
@@ -575,7 +591,11 @@ int LibdaosJournalStore::RenewOwnerLock(const std::string& client_id,
     rc = UpdateSingleValue(th, client_id, kOwnerAkey, EncodeOwnerLock(cur));
     if (rc == 0) rc = daos_tx_commit(th, nullptr);
     (void)daos_tx_close(th, nullptr);
-    if (rc == -DER_TX_RESTART) continue;
+    if (rc == -DER_TX_RESTART) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(250U * (1U + (i & 7U))));
+      continue;
+    }
     return rc;
   }
   return -EAGAIN;
@@ -590,6 +610,12 @@ int LibdaosJournalStore::ReleaseOwnerLock(const std::string& client_id,
     if (rc != 0) return rc;
     std::string raw;
     rc = FetchSingleValue(th, client_id, kOwnerAkey, &raw);
+    if (rc == -DER_TX_RESTART) {
+      (void)daos_tx_close(th, nullptr);
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(250U * (1U + (i & 7U))));
+      continue;
+    }
     if (rc == -ENOENT) {
       (void)daos_tx_close(th, nullptr);
       return 0;
@@ -606,7 +632,11 @@ int LibdaosJournalStore::ReleaseOwnerLock(const std::string& client_id,
     rc = PunchAkey(th, client_id, kOwnerAkey);
     if (rc == 0) rc = daos_tx_commit(th, nullptr);
     (void)daos_tx_close(th, nullptr);
-    if (rc == -DER_TX_RESTART) continue;
+    if (rc == -DER_TX_RESTART) {
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(250U * (1U + (i & 7U))));
+      continue;
+    }
     return rc;
   }
   return -EAGAIN;

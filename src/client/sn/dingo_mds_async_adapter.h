@@ -155,6 +155,8 @@ class DingoMdsAsyncAdapter final : public IAsyncMeta {
   void ListXattr(Ino ino, MetaXattrListCb cb) override;
 
   void OpenSession(Ino ino, uint64_t session_id, MetaVoidCb cb) override;
+  void ReattachOpenSession(Ino ino, uint64_t session_id,
+                           MetaVoidCb cb) override;
   void CloseSession(Ino ino, uint64_t session_id, MetaVoidCb cb) override;
 
   static int MapMdsErrno(pb::error::Errno err);

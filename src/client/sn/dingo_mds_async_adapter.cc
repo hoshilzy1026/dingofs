@@ -2310,6 +2310,19 @@ void DingoMdsAsyncAdapter::OpenSession(Ino ino, uint64_t session_id,
       });
 }
 
+void DingoMdsAsyncAdapter::ReattachOpenSession(Ino ino, uint64_t session_id,
+                                               MetaVoidCb cb) {
+  if (IsSelfFenced()) {
+    cb(-EIO);
+    return;
+  }
+  const std::string sid_str = MakeSessionIdStr(session_id);
+  if (lease_monitor_) {
+    lease_monitor_->RegisterOpenSession(ino, sid_str);
+  }
+  cb(0);
+}
+
 void DingoMdsAsyncAdapter::CloseSession(Ino ino, uint64_t session_id,
                                         MetaVoidCb cb) {
   auto ep = PickEndpoint();

@@ -73,6 +73,7 @@ inline constexpr uint16_t kSqFlagCreat = 1U << 4;
 inline constexpr uint16_t kSqFlagRdOnly = 1U << 5;
 inline constexpr uint16_t kSqFlagWrOnly = 1U << 6;
 inline constexpr uint16_t kSqFlagRdWr = 1U << 7;
+inline constexpr uint16_t kSqFlagReopen = 1U << 8;
 
 struct alignas(64) Sqe {
   uint64_t req_id{0};

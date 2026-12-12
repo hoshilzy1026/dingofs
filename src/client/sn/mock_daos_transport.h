@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <tuple>
 #include <vector>
 
@@ -35,7 +36,7 @@ namespace sn {
 
 class MockDaosTransport final : public IDaosTransport {
  public:
-  MockDaosTransport() = default;
+  explicit MockDaosTransport(std::string persist_dir = "");
   ~MockDaosTransport() override = default;
 
   MockDaosTransport(const MockDaosTransport&) = delete;
@@ -50,7 +51,8 @@ class MockDaosTransport final : public IDaosTransport {
                 const void* data, uint32_t len, DaosDoneFn cb,
                 void* ctx) override;
   int SubmitGet(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
-                void* buf, uint32_t len, DaosDoneFn cb, void* ctx) override;
+                void* buf, uint32_t len, DaosDoneFn cb,
+                void* ctx) override;
   int SubmitPunch(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
                   DaosDoneFn cb, void* ctx) override;
 
@@ -126,10 +128,12 @@ class MockDaosTransport final : public IDaosTransport {
                          route.akey_u64};
   }
 
+  std::string BlockFilePath(const BlockKeyTuple& key) const;
   void ExecuteOp(PendingOp& op, int* out_rc, uint32_t* out_bytes);
   void ConsumeFaults(const BlockKeyTuple& key, uint64_t* delay_us, int* err_rc);
   MockPoller* PollerFor(unsigned shard_id) const;
 
+  std::string persist_dir_;
   mutable std::mutex kv_mu_;
   std::map<BlockKeyTuple, std::vector<uint8_t>> kv_;
 

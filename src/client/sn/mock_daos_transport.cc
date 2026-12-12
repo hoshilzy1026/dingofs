@@ -16,10 +16,16 @@
 
 #include "client/sn/mock_daos_transport.h"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
+#include <utility>
 
 namespace dingofs {
 namespace client {
@@ -35,6 +41,19 @@ uint64_t NowNs() {
 }
 
 }  // namespace
+
+MockDaosTransport::MockDaosTransport(std::string persist_dir)
+    : persist_dir_(std::move(persist_dir)) {
+  if (!persist_dir_.empty()) {
+    ::mkdir(persist_dir_.c_str(), 0755);
+  }
+}
+
+std::string MockDaosTransport::BlockFilePath(const BlockKeyTuple& key) const {
+  return persist_dir_ + "/" + (key.use_ec ? "1_" : "0_") +
+         std::to_string(key.shard_index) + "_" + std::to_string(key.dkey_u64) +
+         "_" + std::to_string(key.akey_u64) + ".blk";
+}
 
 MockDaosTransport::MockPoller::MockPoller(MockDaosTransport* owner,
                                           unsigned shard_id,
@@ -258,13 +277,69 @@ void MockDaosTransport::ExecuteOp(PendingOp& op, int* out_rc,
   std::lock_guard<std::mutex> lock(kv_mu_);
   switch (op.kind) {
     case OpKind::kPut: {
-      kv_[op.key] = std::move(op.write_data);
+      const auto& stored = (kv_[op.key] = std::move(op.write_data));
+      if (!persist_dir_.empty()) {
+        const std::string path = BlockFilePath(op.key);
+        const std::string tmp = path + ".tmp";
+        const int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd < 0) {
+          *out_rc = -EIO;
+          *out_bytes = 0;
+          return;
+        }
+        size_t off = 0;
+        bool write_ok = true;
+        while (off < stored.size()) {
+          const ssize_t w = ::write(fd, stored.data() + off, stored.size() - off);
+          if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            write_ok = false;
+            break;
+          }
+          off += static_cast<size_t>(w);
+        }
+        ::close(fd);
+        if (!write_ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+          ::unlink(tmp.c_str());
+          *out_rc = -EIO;
+          *out_bytes = 0;
+          return;
+        }
+      }
       *out_rc = 0;
       *out_bytes = op.len;
       return;
     }
     case OpKind::kGet: {
       auto it = kv_.find(op.key);
+      if (it == kv_.end() && !persist_dir_.empty()) {
+        const std::string path = BlockFilePath(op.key);
+        const int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd >= 0) {
+          struct stat st {};
+          std::vector<uint8_t> disk_val;
+          if (::fstat(fd, &st) == 0 && st.st_size >= 0) {
+            disk_val.resize(static_cast<size_t>(st.st_size));
+            size_t off = 0;
+            bool read_ok = true;
+            while (off < disk_val.size()) {
+              const ssize_t r =
+                  ::read(fd, disk_val.data() + off, disk_val.size() - off);
+              if (r < 0) {
+                if (errno == EINTR) continue;
+                read_ok = false;
+                break;
+              }
+              if (r == 0) break;
+              off += static_cast<size_t>(r);
+            }
+            if (read_ok && off == disk_val.size()) {
+              it = kv_.emplace(op.key, std::move(disk_val)).first;
+            }
+          }
+          ::close(fd);
+        }
+      }
       if (it == kv_.end()) {
         // P0-8: Missing block must never be zero-filled silently.
         *out_rc = kErrBlockMissing;
@@ -286,6 +361,9 @@ void MockDaosTransport::ExecuteOp(PendingOp& op, int* out_rc,
     }
     case OpKind::kPunch: {
       kv_.erase(op.key);
+      if (!persist_dir_.empty()) {
+        ::unlink(BlockFilePath(op.key).c_str());
+      }
       *out_rc = 0;
       *out_bytes = 0;
       return;
@@ -320,8 +398,13 @@ size_t MockDaosTransport::BlockCount() const {
 }
 
 bool MockDaosTransport::Exists(const blockaccess::DaosKeyRoute& route) const {
+  const auto key = ToTuple(route);
   std::lock_guard<std::mutex> lock(kv_mu_);
-  return kv_.find(ToTuple(route)) != kv_.end();
+  if (kv_.find(key) != kv_.end()) return true;
+  if (!persist_dir_.empty()) {
+    return ::access(BlockFilePath(key).c_str(), F_OK) == 0;
+  }
+  return false;
 }
 
 uint64_t MockDaosTransport::PollBlockSleeps(unsigned shard_id) const {

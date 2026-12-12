@@ -190,6 +190,10 @@ class IAsyncMeta {
     (void)session_id;
     cb(0);
   }
+  virtual void ReattachOpenSession(Ino ino, uint64_t session_id,
+                                   MetaVoidCb cb) {
+    OpenSession(ino, session_id, std::move(cb));
+  }
   virtual void CloseSession(Ino ino, uint64_t session_id, MetaVoidCb cb) {
     (void)ino;
     (void)session_id;

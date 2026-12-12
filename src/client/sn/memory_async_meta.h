@@ -135,6 +135,8 @@ class MemoryAsyncMeta final : public IAsyncMeta {
   void RemoveXattr(Ino ino, const std::string& name, MetaVoidCb cb) override;
   void ListXattr(Ino ino, MetaXattrListCb cb) override;
   void OpenSession(Ino ino, uint64_t session_id, MetaVoidCb cb) override;
+  void ReattachOpenSession(Ino ino, uint64_t session_id,
+                           MetaVoidCb cb) override;
   void CloseSession(Ino ino, uint64_t session_id, MetaVoidCb cb) override;
 
   // Test & chaos helpers modeling server-side MDS state and faults.

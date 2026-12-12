@@ -73,6 +73,7 @@ struct Session {
     Ino ino{0};
     uint16_t flags{0};
     uint64_t seen_wb_err_seq{0};
+    uint64_t mds_session_id{0};
   };
   std::mutex fd_mu;
   uint32_t next_fd{3};
@@ -152,7 +153,7 @@ struct Session {
       std::atomic<bool> done{false};
       std::mutex m;
       std::condition_variable cv;
-      meta->CloseSession(h.ino, id, [&](int) {
+      meta->CloseSession(h.ino, h.mds_session_id, [&](int) {
         std::lock_guard<std::mutex> lk(m);
         done.store(true, std::memory_order_release);
         cv.notify_all();
@@ -356,6 +357,8 @@ struct SnDaemon::Impl {
 
   std::atomic<bool> stopping{false};
   std::atomic<uint64_t> next_session_id{1};
+  std::atomic<uint64_t> next_mds_session_id{
+      (static_cast<uint64_t>(::getpid()) << 32) | 1ULL};
   std::atomic<uint64_t> drained_sessions{0};
   std::atomic<uint64_t> rejected_sqes{0};
   std::atomic<uint32_t> test_after_pop_delay_us{0};
@@ -993,9 +996,11 @@ struct SnDaemon::Impl {
                   CompleteSimple(s, req_id, crc);
                   return;
                 }
-                meta->OpenSession(attr.ino, s->id,
+                const uint64_t tok = next_mds_session_id.fetch_add(
+                    1, std::memory_order_relaxed);
+                meta->OpenSession(attr.ino, tok,
                                   [this, s, parent, name, attr, flags, req_id,
-                                   pool_id, seg_off, out_cap](int orc) {
+                                   pool_id, seg_off, out_cap, tok](int orc) {
                                     if (orc != 0) {
                                       CompleteSimple(s, req_id, orc);
                                       return;
@@ -1004,7 +1009,7 @@ struct SnDaemon::Impl {
                                     const int eorc =
                                         engine->Open(attr.ino, &seq);
                                     if (eorc != 0) {
-                                      meta->CloseSession(attr.ino, s->id,
+                                      meta->CloseSession(attr.ino, tok,
                                                          [](int) {});
                                       CompleteSimple(s, req_id, eorc);
                                       return;
@@ -1016,7 +1021,7 @@ struct SnDaemon::Impl {
                                       s->fds.emplace(
                                           fd_num, Session::OpenHandle{
                                                       fd_num, attr.ino, flags,
-                                                      seq});
+                                                      seq, tok});
                                     }
                                     if (out_cap >= sizeof(ShmAttrWire)) {
                                       uint8_t* out = nullptr;
@@ -1029,9 +1034,9 @@ struct SnDaemon::Impl {
                                     NotifyEntryAsync(
                                         parent, name, attr.ino, false,
                                         [this, s, req_id, ino = attr.ino,
-                                         fd_num]() {
+                                         fd_num, tok]() {
                                           CompleteSimple(s, req_id, 0, ino, 0,
-                                                         fd_num);
+                                                         fd_num, 0, tok);
                                         });
                                   });
               });
@@ -1042,12 +1047,17 @@ struct SnDaemon::Impl {
         const Ino ino = sqe.ino;
         const uint16_t flags = sqe.flags;
         const uint64_t req_id = sqe.req_id;
+        const bool is_reopen =
+            (flags & kSqFlagReopen) != 0 && sqe.aux64 != 0;
+        const uint64_t reopen_tok = sqe.aux64;
+        const uint16_t handle_flags =
+            static_cast<uint16_t>(flags & ~kSqFlagReopen);
         int need = 0;
         if ((flags & kSqFlagRdOnly) != 0) need |= kAccessRead;
         if ((flags & kSqFlagWrOnly) != 0) need |= kAccessWrite;
         if ((flags & kSqFlagRdWr) != 0) need |= (kAccessRead | kAccessWrite);
-        meta->GetAttr(ino, [this, s, ino, flags, need, req_id](int grc,
-                                                               const Attr& a) {
+        meta->GetAttr(ino, [this, s, ino, handle_flags, is_reopen, reopen_tok,
+                            need, req_id](int grc, const Attr& a) {
           if (grc != 0) {
             CompleteSimple(s, req_id, grc);
             return;
@@ -1060,7 +1070,12 @@ struct SnDaemon::Impl {
             CompleteSimple(s, req_id, -EACCES);
             return;
           }
-          meta->OpenSession(ino, s->id, [this, s, ino, flags, req_id](int orc) {
+          const bool use_reattach = (is_reopen && a.nlink == 0);
+          const uint64_t tok =
+              use_reattach
+                  ? reopen_tok
+                  : next_mds_session_id.fetch_add(1, std::memory_order_relaxed);
+          auto after_session = [this, s, ino, handle_flags, req_id, tok](int orc) {
             if (orc != 0) {
               CompleteSimple(s, req_id, orc);
               return;
@@ -1068,7 +1083,7 @@ struct SnDaemon::Impl {
             uint64_t seq = 0;
             const int eorc = engine->Open(ino, &seq);
             if (eorc != 0) {
-              meta->CloseSession(ino, s->id, [](int) {});
+              meta->CloseSession(ino, tok, [](int) {});
               CompleteSimple(s, req_id, eorc);
               return;
             }
@@ -1076,10 +1091,16 @@ struct SnDaemon::Impl {
             {
               std::lock_guard<std::mutex> lk(s->fd_mu);
               fd_num = s->next_fd++;
-              s->fds.emplace(fd_num, Session::OpenHandle{fd_num, ino, flags, seq});
+              s->fds.emplace(fd_num, Session::OpenHandle{
+                                         fd_num, ino, handle_flags, seq, tok});
             }
-            CompleteSimple(s, req_id, 0, ino, 0, fd_num);
-          });
+            CompleteSimple(s, req_id, 0, ino, 0, fd_num, 0, tok);
+          };
+          if (use_reattach) {
+            meta->ReattachOpenSession(ino, tok, std::move(after_session));
+          } else {
+            meta->OpenSession(ino, tok, std::move(after_session));
+          }
         });
         return;
       }
@@ -1100,7 +1121,8 @@ struct SnDaemon::Impl {
                            [](int) {});
         uint64_t seq = h.seen_wb_err_seq;
         const int crc = engine->Close(h.ino, &seq);
-        meta->CloseSession(h.ino, s->id, [this, s, req_id, crc, h](int rc) {
+        meta->CloseSession(h.ino, h.mds_session_id,
+                           [this, s, req_id, crc, h](int rc) {
           CompleteSimple(s, req_id, crc != 0 ? crc : rc, h.ino);
         });
         return;
