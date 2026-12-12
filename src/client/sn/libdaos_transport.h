@@ -19,6 +19,7 @@
 
 #ifdef DINGOFS_SN_WITH_LIBDAOS
 
+#include <daos.h>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -61,6 +62,10 @@ class LibdaosTransport final : public IDaosTransport {
                   DaosDoneFn cb, void* ctx) override;
 
   uint32_t Inflight(unsigned shard_id) const override;
+
+  daos_handle_t ContainerHandle() const;
+  const blockaccess::DaosOptions& DaosOpts() const { return cfg_.options; }
+  uint64_t HandleRebuildCount() const;
 
  private:
   struct Impl;

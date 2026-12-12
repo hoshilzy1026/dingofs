@@ -76,6 +76,7 @@ struct LibdaosTransport::Impl {
   std::vector<daos_handle_t> rp_ohs;
   std::vector<daos_handle_t> ec_ohs;
   bool has_ec{false};
+  std::atomic<uint64_t> handle_rebuilds{0};
 };
 
 class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
@@ -653,6 +654,14 @@ int LibdaosTransport::SubmitPunch(unsigned shard_id,
 uint32_t LibdaosTransport::Inflight(unsigned shard_id) const {
   DaosEqPoller* poller = PollerFor(shard_id);
   return poller != nullptr ? poller->inflight() : 0;
+}
+
+daos_handle_t LibdaosTransport::ContainerHandle() const {
+  return impl_ ? impl_->coh : DAOS_HDL_INVAL;
+}
+
+uint64_t LibdaosTransport::HandleRebuildCount() const {
+  return impl_ ? impl_->handle_rebuilds.load(std::memory_order_relaxed) : 0;
 }
 
 }  // namespace sn

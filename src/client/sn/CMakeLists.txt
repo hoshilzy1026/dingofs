@@ -26,6 +26,8 @@ set(DINGOFS_SN_SRCS
   mds_socket_rst.cc
   mds_lease.cc
   dingo_mds_async_adapter.cc
+  slice_journal.cc
+  offline_gc.cc
 )
 
 if(WITH_LIBDAOS)
@@ -40,7 +42,7 @@ target_include_directories(dingofs_sn_core PUBLIC
 
 if(WITH_LIBDAOS)
   target_compile_definitions(dingofs_sn_core PUBLIC DINGOFS_SN_WITH_LIBDAOS=1)
-  target_include_directories(dingofs_sn_core PRIVATE ${DAOS_INCLUDE_DIR})
+  target_include_directories(dingofs_sn_core PUBLIC ${DAOS_INCLUDE_DIR})
 endif()
 
 target_link_libraries(dingofs_sn_core
