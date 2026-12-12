@@ -432,6 +432,7 @@ struct ChunkEngine::Impl {
   InodePubTable pubs;
   std::vector<std::unique_ptr<ShardState>> shards;
   std::atomic<bool> stopping{false};
+  std::atomic<bool> self_fenced{false};
   std::atomic<uint64_t> sim_clock_offset_ms{0};
 };
 
@@ -2759,6 +2760,10 @@ int ChunkEngine::Stat(Ino ino, Attr* out_attr) {
 
 void ChunkEngine::WriteAsync(Ino ino, uint64_t off, const void* data,
                              uint32_t len, WriteFlags flags, StatusCb cb) {
+  if (impl_->self_fenced.load(std::memory_order_acquire)) {
+    cb(-EIO);
+    return;
+  }
   if (len == 0) {
     cb(0);
     return;
@@ -2911,6 +2916,10 @@ void ChunkEngine::ReadAsync(Ino ino, uint64_t off, void* buf, uint32_t len,
 void ChunkEngine::WriteAsyncRaw(Ino ino, uint64_t off, const void* data,
                                 uint32_t len, WriteFlags flags, RawStatusCb cb,
                                 void* ctx) {
+  if (impl_->self_fenced.load(std::memory_order_acquire)) {
+    cb(ctx, -EIO);
+    return;
+  }
   if (len == 0) {
     cb(ctx, 0);
     return;
@@ -2965,6 +2974,10 @@ void ChunkEngine::FsyncAsync(Ino ino, uint64_t* seen_wb_err_seq, StatusCb cb) {
 }
 
 void ChunkEngine::TruncateAsync(Ino ino, uint64_t new_len, StatusCb cb) {
+  if (impl_->self_fenced.load(std::memory_order_acquire)) {
+    cb(-EIO);
+    return;
+  }
   const unsigned ino_shard = impl_->InoCore(ino);
   impl_->PostToShard(
       ino_shard, [this, ino_shard, ino, new_len, cb = std::move(cb)]() mutable {
@@ -2974,6 +2987,10 @@ void ChunkEngine::TruncateAsync(Ino ino, uint64_t new_len, StatusCb cb) {
 
 void ChunkEngine::FallocateAsync(Ino ino, FallocateMode mode, uint64_t off,
                                  uint64_t len, StatusCb cb) {
+  if (impl_->self_fenced.load(std::memory_order_acquire)) {
+    cb(-EIO);
+    return;
+  }
   const unsigned ino_shard = impl_->InoCore(ino);
   impl_->PostToShard(ino_shard, [this, ino_shard, ino, mode, off, len,
                                  cb = std::move(cb)]() mutable {
@@ -3053,6 +3070,70 @@ int ChunkEngine::Close(Ino ino, uint64_t* seen_wb_err_seq) {
     return pub->CheckWbErr(seen_wb_err_seq);
   }
   return 0;
+}
+
+void ChunkEngine::SetSelfFenced(bool fenced) {
+  impl_->self_fenced.store(fenced, std::memory_order_release);
+}
+
+bool ChunkEngine::IsSelfFenced() const {
+  return impl_->self_fenced.load(std::memory_order_acquire);
+}
+
+void ChunkEngine::MarkAllUncommittedLostEio() {
+  if (impl_->stopping.load(std::memory_order_acquire)) {
+    return;
+  }
+  blockcache::RunOnAllAndWait([this](unsigned s) -> blockcache::Future<> {
+    auto& sh = *impl_->shards[s];
+    sh.next_slice_id = 0;
+    sh.slice_id_end = 0;
+
+    for (auto& [ino, ist] : sh.inodes) {
+      (void)ino;
+      if (!ist.dirty_chunks.empty() && ist.pub) {
+        ist.pub->RecordWbErr(-EIO);
+        ist.dirty_chunks.clear();
+      }
+    }
+
+    for (auto& [key, cs] : sh.chunks) {
+      (void)key;
+      const bool had_pending = !cs.commit_q.empty() || cs.writeslice_inflight;
+      if (had_pending && cs.pub) {
+        cs.pub->RecordWbErr(-EIO);
+      }
+      for (auto& ps : cs.commit_q) {
+        if (ps.has_direct_cb) {
+          ps.has_direct_cb = false;
+          if (ps.raw_direct_cb != nullptr) {
+            ps.raw_direct_cb(ps.raw_direct_ctx, -EIO);
+          } else if (ps.direct_cb) {
+            ps.direct_cb(-EIO);
+          }
+        }
+        for (auto& w : ps.sync_waiters) {
+          if (w) w(-EIO);
+        }
+      }
+      cs.commit_q.clear();
+      cs.writeslice_inflight = false;
+      cs.inflight_batch = InflightWriteBatch{};
+
+      auto flush_waiters = std::move(cs.flush_waiters);
+      cs.flush_waiters.clear();
+      for (auto& fw : flush_waiters) {
+        if (fw.second) fw.second(-EIO);
+      }
+
+      auto fence_waiters = std::move(cs.fence_waiters);
+      cs.fence_waiters.clear();
+      for (auto& fn : fence_waiters) {
+        if (fn) fn(-EIO);
+      }
+    }
+    return blockcache::MakeReadyFuture<>();
+  });
 }
 
 void ChunkEngine::InvalidateLocalCachesForTest(Ino ino) {

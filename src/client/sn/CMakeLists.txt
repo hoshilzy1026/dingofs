@@ -23,6 +23,9 @@ set(DINGOFS_SN_SRCS
   sn_sdk.cc
   fuse_notify.cc
   sn_fuse.cc
+  mds_socket_rst.cc
+  mds_lease.cc
+  dingo_mds_async_adapter.cc
 )
 
 if(WITH_LIBDAOS)
@@ -44,6 +47,8 @@ target_link_libraries(dingofs_sn_core
   PUBLIC
   blockcache_core
   daos_accesser
+  PROTO_OBJS
+  brpc::brpc
   glog::glog
   gflags::gflags
   ${FUSE3_LIBRARY}

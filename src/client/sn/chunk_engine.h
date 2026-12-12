@@ -100,6 +100,11 @@ class ChunkEngine {
 
   // Test helpers for simulating remount / cache reset and inspecting clock.
   void InvalidateLocalCachesForTest(Ino ino);
+  // N5 / D2: Lease self-fencing & uncommitted slice invalidation on recovery.
+  void SetSelfFenced(bool fenced);
+  bool IsSelfFenced() const;
+  void MarkAllUncommittedLostEio();
+
   void SetNowMsForTest(uint64_t now_ms);
   void AdvanceNowMsForTest(uint64_t delta_ms);
   uint64_t NowMs() const;
