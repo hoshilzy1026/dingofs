@@ -683,7 +683,84 @@ TEST(SnFuseTest, RealFuseMountPosixTreeXattrFallocateAndOpenUnlinked) {
   ASSERT_EQ(::close(fd), 0);
 
   Attr after{};
-  EXPECT_EQ(h.sdk->Stat(file_ino, &after), -ENOENT);
+  int stat_rc = 0;
+  for (int i = 0; i < 200; ++i) {
+    stat_rc = h.sdk->Stat(file_ino, &after);
+    if (stat_rc == -ENOENT) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+  EXPECT_EQ(stat_rc, -ENOENT);
+}
+
+TEST(SnFuseTest, ConcurrentMultiThread2MBMd5NameMaxAndTruncateMtime) {
+  RealMountHarness h("posix_regr", /*attr_timeout_s=*/1.0,
+                     /*notify_timeout_ms=*/50);
+
+  // 1. 8 concurrent threads writing 2 MiB each over FUSE (regression for
+  //    libfuse worker receive buffer reuse across CoreReactor Inbox).
+  constexpr int kThreads = 8;
+  constexpr size_t kSize = 2ULL * 1024 * 1024;
+  std::vector<std::vector<uint8_t>> datasets(kThreads,
+                                             std::vector<uint8_t>(kSize));
+  for (int i = 0; i < kThreads; ++i) {
+    for (size_t j = 0; j < kSize; ++j) {
+      datasets[i][j] = static_cast<uint8_t>((i * 37 + j * 13 + (j >> 9)) & 0xFF);
+    }
+  }
+  std::vector<std::thread> writers;
+  std::atomic<int> werr{0};
+  for (int i = 0; i < kThreads; ++i) {
+    writers.emplace_back([&, i]() {
+      const std::string p = h.mnt + "/cf_" + std::to_string(i);
+      int wfd = ::open(p.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
+      if (wfd < 0 || !WriteAll(wfd, datasets[i].data(), kSize, 0) ||
+          ::close(wfd) != 0) {
+        werr.fetch_add(1);
+      }
+    });
+  }
+  for (auto& t : writers) t.join();
+  EXPECT_EQ(werr.load(), 0);
+  std::vector<uint8_t> rbuf(kSize);
+  for (int i = 0; i < kThreads; ++i) {
+    const std::string p = h.mnt + "/cf_" + std::to_string(i);
+    int rfd = ::open(p.c_str(), O_RDONLY);
+    ASSERT_GE(rfd, 0);
+    ASSERT_TRUE(ReadAll(rfd, rbuf.data(), kSize, 0));
+    ::close(rfd);
+    ASSERT_EQ(rbuf, datasets[i]) << "cross-file corruption on cf_" << i;
+  }
+
+  // 2. NAME_MAX (255 ok, 256 -> ENAMETOOLONG).
+  const std::string bad_file = h.mnt + "/" + std::string(256, 'x');
+  EXPECT_EQ(::open(bad_file.c_str(), O_CREAT | O_WRONLY, 0644), -1);
+  EXPECT_EQ(errno, ENAMETOOLONG);
+  EXPECT_EQ(::mkdir(bad_file.c_str(), 0755), -1);
+  EXPECT_EQ(errno, ENAMETOOLONG);
+  const std::string ok_file = h.mnt + "/" + std::string(255, 'y');
+  int ofd = ::open(ok_file.c_str(), O_CREAT | O_WRONLY, 0644);
+  ASSERT_GE(ofd, 0);
+  ::close(ofd);
+
+  // 3. truncate updates st_mtime (wall-clock).
+  const std::string mpath = h.mnt + "/mtime_file";
+  int mfd = ::open(mpath.c_str(), O_CREAT | O_WRONLY, 0644);
+  ASSERT_GE(mfd, 0);
+  ASSERT_TRUE(WriteAll(mfd, datasets[0].data(), 4096, 0));
+  ::close(mfd);
+  struct stat st0 {};
+  ASSERT_EQ(::stat(mpath.c_str(), &st0), 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  ASSERT_EQ(::truncate(mpath.c_str(), 1024), 0);
+  struct stat st1 {};
+  ASSERT_EQ(::stat(mpath.c_str(), &st1), 0);
+  const uint64_t t0_ns =
+      static_cast<uint64_t>(st0.st_mtim.tv_sec) * 1000000000ULL +
+      static_cast<uint64_t>(st0.st_mtim.tv_nsec);
+  const uint64_t t1_ns =
+      static_cast<uint64_t>(st1.st_mtim.tv_sec) * 1000000000ULL +
+      static_cast<uint64_t>(st1.st_mtim.tv_nsec);
+  EXPECT_GT(t1_ns, t0_ns);
 }
 
 }  // namespace

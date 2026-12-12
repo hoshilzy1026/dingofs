@@ -104,6 +104,14 @@ struct alignas(64) InodePub {
     return true;
   }
 
+  void UpdateMtimeMax(uint64_t mtime_ns) noexcept {
+    const uint64_t s = AcquireWriteSeq();
+    if (mtime_ns > mtime_ns_.load(std::memory_order_relaxed)) {
+      mtime_ns_.store(mtime_ns, std::memory_order_relaxed);
+    }
+    ReleaseWriteSeq(s);
+  }
+
   // Called strictly by ino_core.
   uint64_t BeginFence(uint64_t new_len, uint64_t fence_from,
                       uint64_t fence_to) noexcept {

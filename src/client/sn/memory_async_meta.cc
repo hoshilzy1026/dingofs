@@ -25,6 +25,15 @@ namespace dingofs {
 namespace client {
 namespace sn {
 
+namespace {
+inline uint64_t WallNowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+}  // namespace
+
 bool MemoryAsyncMeta::HeldRpc::HasArrived() const {
   std::lock_guard<std::mutex> lock(mu_);
   return arrived_;
@@ -72,7 +81,7 @@ MemoryAsyncMeta::MemoryAsyncMeta(Config cfg)
   root.attr.mode = 0755;
   root.attr.nlink = 2;
   root.attr.version = 1;
-  const uint64_t ts = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+  const uint64_t ts = WallNowNs();
   root.attr.atime_ns = ts;
   root.attr.mtime_ns = ts;
   root.attr.ctime_ns = ts;
@@ -297,7 +306,7 @@ void MemoryAsyncMeta::CreateFile(Ino ino, uint64_t initial_len, MetaAttrCb cb) {
             st.attr.type = FileType::kFile;
             st.attr.length = initial_len;
             st.attr.version = 1;
-            const uint64_t ts = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            const uint64_t ts = WallNowNs();
             st.attr.atime_ns = ts;
             st.attr.ctime_ns = ts;
             st.attr.mtime_ns = ts;
@@ -418,8 +427,9 @@ void MemoryAsyncMeta::WriteSlice(Ino ino, ChunkIdx chunk_idx,
           inode.attr.length = end;
         }
         ++inode.attr.version;
-        inode.attr.mtime_ns =
-            now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+        const uint64_t ts = WallNowNs();
+        inode.attr.mtime_ns = ts;
+        inode.attr.ctime_ns = std::max(inode.attr.ctime_ns, ts);
       }
       *ver = chunk.version;
       *new_len = inode.attr.length;
@@ -459,8 +469,9 @@ void MemoryAsyncMeta::WriteSlice(Ino ino, ChunkIdx chunk_idx,
     }
     inode.attr.length = max_end;
     ++inode.attr.version;
-    inode.attr.mtime_ns =
-        now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+    const uint64_t ts = WallNowNs();
+    inode.attr.mtime_ns = ts;
+    inode.attr.ctime_ns = std::max(inode.attr.ctime_ns, ts);
     *ver = chunk.version;
     *new_len = inode.attr.length;
     return 0;
@@ -501,7 +512,9 @@ void MemoryAsyncMeta::FlushFile(Ino ino, uint64_t length, MetaAttrCb cb) {
             if (length > it->second.attr.length) {
               it->second.attr.length = length;
               ++it->second.attr.version;
-              it->second.attr.mtime_ns = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+              const uint64_t ts = WallNowNs();
+              it->second.attr.mtime_ns = ts;
+              it->second.attr.ctime_ns = std::max(it->second.attr.ctime_ns, ts);
             }
             out = it->second.attr;
           }
@@ -526,7 +539,9 @@ void MemoryAsyncMeta::RollbackFile(Ino ino, uint64_t length, MetaAttrCb cb) {
           } else {
             it->second.attr.length = length;
             ++it->second.attr.version;
-            it->second.attr.mtime_ns = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            const uint64_t ts = WallNowNs();
+            it->second.attr.mtime_ns = ts;
+            it->second.attr.ctime_ns = std::max(it->second.attr.ctime_ns, ts);
             out = it->second.attr;
           }
         }
@@ -554,7 +569,9 @@ void MemoryAsyncMeta::SetAttrSize(Ino ino, uint64_t new_size, MetaAttrCb cb) {
             }
             it->second.attr.length = new_size;
             ++it->second.attr.version;
-            it->second.attr.mtime_ns = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+            const uint64_t ts = WallNowNs();
+            it->second.attr.mtime_ns = ts;
+            it->second.attr.ctime_ns = std::max(it->second.attr.ctime_ns, ts);
             out = it->second.attr;
           }
         }
@@ -589,7 +606,9 @@ void MemoryAsyncMeta::Fallocate(Ino ino, FallocateMode mode, uint64_t off,
                   AppendZeroSlicesLocked(&inode, off, off + len);
                 }
                 ++inode.attr.version;
-                inode.attr.mtime_ns = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                const uint64_t ts = WallNowNs();
+                inode.attr.mtime_ns = ts;
+                inode.attr.ctime_ns = std::max(inode.attr.ctime_ns, ts);
                 break;
               }
               case FallocateMode::kZeroRange: {
@@ -598,12 +617,16 @@ void MemoryAsyncMeta::Fallocate(Ino ino, FallocateMode mode, uint64_t off,
                   inode.attr.length = off + len;
                 }
                 ++inode.attr.version;
-                inode.attr.mtime_ns = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                const uint64_t ts = WallNowNs();
+                inode.attr.mtime_ns = ts;
+                inode.attr.ctime_ns = std::max(inode.attr.ctime_ns, ts);
                 break;
               }
               case FallocateMode::kCollapseRange: {
                 CollapseRangeLocked(&inode, off, len);
-                inode.attr.mtime_ns = now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                const uint64_t ts = WallNowNs();
+                inode.attr.mtime_ns = ts;
+                inode.attr.ctime_ns = std::max(inode.attr.ctime_ns, ts);
                 break;
               }
             }
@@ -697,9 +720,13 @@ bool MemoryAsyncMeta::HasInodeForTest(Ino ino) const {
 
 namespace {
 
-bool ValidChildName(const std::string& name) {
-  return !name.empty() && name != "." && name != ".." &&
-         name.find('/') == std::string::npos;
+int ValidateChildName(const std::string& name) {
+  if (name.size() > 255) return -ENAMETOOLONG;
+  if (name.empty() || name == "." || name == ".." ||
+      name.find('/') != std::string::npos) {
+    return -EINVAL;
+  }
+  return 0;
 }
 
 template <size_t kBuckets, typename Bucket>
@@ -743,6 +770,10 @@ void MemoryAsyncMeta::Lookup(Ino parent, const std::string& name,
   DispatchOrHold(
       OpType::kLookup,
       [this, parent, name, cb](int forced_rc) {
+        if (name.size() > 255) {
+          cb(forced_rc != 0 ? forced_rc : -ENAMETOOLONG, Attr{});
+          return;
+        }
         if (name.empty() || name.find('/') != std::string::npos) {
           cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
           return;
@@ -796,8 +827,8 @@ void MemoryAsyncMeta::Mkdir(Ino parent, const std::string& name, uint32_t mode,
   DispatchOrHold(
       OpType::kMkdir,
       [this, parent, name, mode, uid, gid, cb](int forced_rc) {
-        if (!ValidChildName(name)) {
-          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+        if (const int vrc = ValidateChildName(name); vrc != 0) {
+          cb(forced_rc != 0 ? forced_rc : vrc, Attr{});
           return;
         }
         const Ino child_ino = next_ino_.fetch_add(1, std::memory_order_relaxed);
@@ -816,7 +847,7 @@ void MemoryAsyncMeta::Mkdir(Ino parent, const std::string& name, uint32_t mode,
           } else {
             p->auto_created_root = false;
             const uint64_t ts =
-                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                WallNowNs();
             InodeState st;
             st.attr.ino = child_ino;
             st.attr.type = FileType::kDir;
@@ -850,8 +881,8 @@ void MemoryAsyncMeta::CreateNode(Ino parent, const std::string& name,
   DispatchOrHold(
       OpType::kCreateNode,
       [this, parent, name, mode, uid, gid, excl, cb](int forced_rc) {
-        if (!ValidChildName(name)) {
-          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+        if (const int vrc = ValidateChildName(name); vrc != 0) {
+          cb(forced_rc != 0 ? forced_rc : vrc, Attr{});
           return;
         }
         const Ino new_ino = next_ino_.fetch_add(1, std::memory_order_relaxed);
@@ -916,7 +947,7 @@ void MemoryAsyncMeta::CreateNode(Ino parent, const std::string& name,
             continue;  // Raced on creation; re-read existing inode.
           }
           const uint64_t ts =
-              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+              WallNowNs();
           InodeState st;
           st.attr.ino = new_ino;
           st.attr.type = FileType::kFile;
@@ -947,8 +978,8 @@ void MemoryAsyncMeta::Unlink(Ino parent, const std::string& name, MetaVoidCb cb)
   DispatchOrHold(
       OpType::kUnlink,
       [this, parent, name, cb](int forced_rc) {
-        if (!ValidChildName(name)) {
-          cb(forced_rc != 0 ? forced_rc : -EINVAL);
+        if (const int vrc = ValidateChildName(name); vrc != 0) {
+          cb(forced_rc != 0 ? forced_rc : vrc);
           return;
         }
         int rc = 0;
@@ -1000,7 +1031,7 @@ void MemoryAsyncMeta::Unlink(Ino parent, const std::string& name, MetaVoidCb cb)
             break;
           }
           const uint64_t ts =
-              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+              WallNowNs();
           p->children.erase(cit);
           ++p->attr.version;
           p->attr.mtime_ns = ts;
@@ -1025,8 +1056,8 @@ void MemoryAsyncMeta::Rmdir(Ino parent, const std::string& name, MetaVoidCb cb) 
   DispatchOrHold(
       OpType::kRmdir,
       [this, parent, name, cb](int forced_rc) {
-        if (!ValidChildName(name)) {
-          cb(forced_rc != 0 ? forced_rc : -EINVAL);
+        if (const int vrc = ValidateChildName(name); vrc != 0) {
+          cb(forced_rc != 0 ? forced_rc : vrc);
           return;
         }
         int rc = 0;
@@ -1082,7 +1113,7 @@ void MemoryAsyncMeta::Rmdir(Ino parent, const std::string& name, MetaVoidCb cb) 
             break;
           }
           const uint64_t ts =
-              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+              WallNowNs();
           p->children.erase(cit);
           if (p->attr.nlink > 2) --p->attr.nlink;
           ++p->attr.version;
@@ -1109,8 +1140,12 @@ void MemoryAsyncMeta::Rename(Ino old_parent, const std::string& old_name,
   DispatchOrHold(
       OpType::kRename,
       [this, old_parent, old_name, new_parent, new_name, cb](int forced_rc) {
-        if (!ValidChildName(old_name) || !ValidChildName(new_name)) {
-          cb(forced_rc != 0 ? forced_rc : -EINVAL);
+        if (const int v1 = ValidateChildName(old_name); v1 != 0) {
+          cb(forced_rc != 0 ? forced_rc : v1);
+          return;
+        }
+        if (const int v2 = ValidateChildName(new_name); v2 != 0) {
+          cb(forced_rc != 0 ? forced_rc : v2);
           return;
         }
         int rc = 0;
@@ -1224,7 +1259,7 @@ void MemoryAsyncMeta::Rename(Ino old_parent, const std::string& old_name,
           }
 
           const uint64_t ts =
-              now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+              WallNowNs();
           const DirEntry moved{new_name, old_ino, old_st->attr.type};
           op->children.erase(oit);
           if (dst_st != nullptr) {
@@ -1271,8 +1306,8 @@ void MemoryAsyncMeta::Link(Ino ino, Ino new_parent, const std::string& new_name,
   DispatchOrHold(
       OpType::kLink,
       [this, ino, new_parent, new_name, cb](int forced_rc) {
-        if (!ValidChildName(new_name)) {
-          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+        if (const int vrc = ValidateChildName(new_name); vrc != 0) {
+          cb(forced_rc != 0 ? forced_rc : vrc, Attr{});
           return;
         }
         int rc = 0;
@@ -1292,7 +1327,7 @@ void MemoryAsyncMeta::Link(Ino ino, Ino new_parent, const std::string& new_name,
             rc = -EEXIST;
           } else {
             const uint64_t ts =
-                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                WallNowNs();
             np->auto_created_root = false;
             np->children.emplace(new_name,
                                  DirEntry{new_name, ino, st->attr.type});
@@ -1316,8 +1351,8 @@ void MemoryAsyncMeta::Symlink(Ino parent, const std::string& name,
   DispatchOrHold(
       OpType::kSymlink,
       [this, parent, name, target, uid, gid, cb](int forced_rc) {
-        if (!ValidChildName(name)) {
-          cb(forced_rc != 0 ? forced_rc : -EINVAL, Attr{});
+        if (const int vrc = ValidateChildName(name); vrc != 0) {
+          cb(forced_rc != 0 ? forced_rc : vrc, Attr{});
           return;
         }
         const Ino child_ino = next_ino_.fetch_add(1, std::memory_order_relaxed);
@@ -1336,7 +1371,7 @@ void MemoryAsyncMeta::Symlink(Ino parent, const std::string& name,
           } else {
             p->auto_created_root = false;
             const uint64_t ts =
-                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                WallNowNs();
             InodeState st;
             st.attr.ino = child_ino;
             st.attr.type = FileType::kSymlink;
@@ -1429,7 +1464,7 @@ void MemoryAsyncMeta::SetAttr(Ino ino, const SetAttrReq& req, MetaAttrCb cb) {
             rc = -ENOENT;
           } else {
             const uint64_t ts =
-                now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                WallNowNs();
             if (req.has_mode) st->attr.mode = req.mode & 07777U;
             if (req.has_uid) st->attr.uid = req.uid;
             if (req.has_gid) st->attr.gid = req.gid;
@@ -1478,7 +1513,7 @@ void MemoryAsyncMeta::SetXattr(Ino ino, const std::string& name,
             } else {
               st->xattrs[name] = val;
               st->attr.ctime_ns =
-                  now_ms_.load(std::memory_order_relaxed) * 1000000ULL;
+                  WallNowNs();
             }
           }
         }

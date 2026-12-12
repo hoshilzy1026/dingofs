@@ -66,6 +66,13 @@ struct InboxTask : public IoCtx {
   }
 };
 
+uint64_t WallNowNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count());
+}
+
 uint64_t SteadyMs() {
   return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1184,10 +1191,10 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
     return s.IsFenced() && g_end > s.fence_from && g_start < s.fence_to;
   };
 
+  const uint64_t write_mtime_ns = WallNowNs();
   InodePub::Snapshot cur_snap = snap;
   if (g_end > cur_snap.length) {
-    while (
-        !cs.pub->TryExtendLength(cur_snap.epoch, g_end, NowMs() * 1000000ULL)) {
+    while (!cs.pub->TryExtendLength(cur_snap.epoch, g_end, write_mtime_ns)) {
       cur_snap = cs.pub->ReadSnapshot();
       if (cur_snap.exclusive_barrier) {
         cs.exclusive_wait_q.push_back(
@@ -1199,9 +1206,12 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
         return;
       }
       if (g_end <= cur_snap.length) {
+        cs.pub->UpdateMtimeMax(write_mtime_ns);
         break;
       }
     }
+  } else {
+    cs.pub->UpdateMtimeMax(write_mtime_ns);
   }
 
   const bool deferred = is_deferred(cur_snap);
@@ -2049,7 +2059,7 @@ void ChunkEngine::Impl::ExecuteTruncateOnShard(unsigned ino_shard, Ino ino,
                   iit->second.last_write_length = fctx->new_len;
                   iit->second.mds_confirmed_length = fctx->new_len;
                   next_epoch = iit->second.pub->EndFenceSuccess(
-                      fctx->new_len, attr.mtime_ns);
+                      fctx->new_len, std::max(attr.mtime_ns, WallNowNs()));
                 } else {
                   next_epoch =
                       iit->second.pub->EndFenceRollback(fctx->old_len);
@@ -2278,7 +2288,7 @@ void ChunkEngine::Impl::ExecuteFallocateOnShard(unsigned ino_shard, Ino ino,
                   iit->second.last_write_length =
                       std::max(iit->second.last_write_length, attr.length);
                   iit->second.mds_confirmed_length = attr.length;
-                  iit->second.pub->EndFenceSuccess(attr.length, attr.mtime_ns);
+                  iit->second.pub->EndFenceSuccess(attr.length, std::max(attr.mtime_ns, WallNowNs()));
                 } else {
                   iit->second.pub->EndFenceRollback(fctx->old_len);
                 }
@@ -2483,7 +2493,7 @@ void ChunkEngine::Impl::ExecuteCollapseOnShard(unsigned ino_shard, Ino ino,
             iit->second.last_write_length = final_len;
             iit->second.mds_confirmed_length = final_len;
           }
-          iit->second.pub->EndExclusiveBarrier(final_len, mtime_ns);
+          iit->second.pub->EndExclusiveBarrier(final_len, std::max(mtime_ns, WallNowNs()));
         }
         auto bcast_done =
             std::make_shared<std::atomic<size_t>>(shards.size());

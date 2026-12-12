@@ -48,3 +48,15 @@ target_link_libraries(dingofs_sn_core
   gflags::gflags
   ${FUSE3_LIBRARY}
 )
+
+add_executable(dingofs_sn_daemon
+  sn_daemon_main.cc
+)
+target_compile_features(dingofs_sn_daemon PRIVATE cxx_std_20)
+target_link_libraries(dingofs_sn_daemon PRIVATE dingofs_sn_core)
+if(USE_TCMALLOC)
+  target_link_libraries(dingofs_sn_daemon PRIVATE tcmalloc unwind)
+endif()
+set_target_properties(dingofs_sn_daemon PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin
+)

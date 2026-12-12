@@ -207,6 +207,7 @@ struct SnFuseServer::Impl {
             mattr.mtime_ns = std::max(mattr.mtime_ns, eng.mtime_ns);
           }
         }
+        mattr.ctime_ns = std::max(mattr.ctime_ns, mattr.mtime_ns);
       }
       cb(rc, mattr);
     });
@@ -249,6 +250,10 @@ struct SnFuseServer::Impl {
     Impl* self = Self(req);
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string cname(name);
+    if (cname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     self->meta->GetAttr(parent, [self, req, parent, cname, cred](
                                     int prc, const Attr& pattr) {
       if (prc != 0) {
@@ -434,6 +439,10 @@ struct SnFuseServer::Impl {
     Impl* self = Self(req);
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string dname(name);
+    if (dname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     self->meta->GetAttr(
         parent, [self, req, parent, dname, mode, cred](int prc,
                                                        const Attr& pattr) {
@@ -464,6 +473,10 @@ struct SnFuseServer::Impl {
     Impl* self = Self(req);
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string fname(name);
+    if (fname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     self->meta->GetAttr(parent, [self, req, parent, fname, cred](
                                     int prc, const Attr& pattr) {
       if (prc != 0) {
@@ -483,6 +496,10 @@ struct SnFuseServer::Impl {
     Impl* self = Self(req);
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string dname(name);
+    if (dname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     self->meta->GetAttr(parent, [self, req, parent, dname, cred](
                                     int prc, const Attr& pattr) {
       if (prc != 0) {
@@ -502,6 +519,10 @@ struct SnFuseServer::Impl {
     Impl* self = Self(req);
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string sname(name);
+    if (sname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     const std::string starget(link);
     self->meta->GetAttr(parent, [self, req, parent, sname, starget, cred](
                                     int prc, const Attr& pattr) {
@@ -539,6 +560,10 @@ struct SnFuseServer::Impl {
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string oname(name);
     const std::string nname(newname);
+    if (oname.size() > 255 || nname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     self->meta->GetAttr(
         parent, [self, req, parent, oname, newparent, nname, cred](
                     int prc, const Attr& pattr) {
@@ -573,6 +598,10 @@ struct SnFuseServer::Impl {
     Impl* self = Self(req);
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string nname(newname);
+    if (nname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     self->meta->GetAttr(
         newparent, [self, req, ino, newparent, nname, cred](
                        int prc, const Attr& npattr) {
@@ -603,6 +632,10 @@ struct SnFuseServer::Impl {
     Impl* self = Self(req);
     const PeerCred cred = CtxToPeerCred(::fuse_req_ctx(req));
     const std::string fname(name);
+    if (fname.size() > 255) {
+      ReplyErr(req, -ENAMETOOLONG);
+      return;
+    }
     const bool excl = (fi->flags & O_EXCL) != 0;
     const struct fuse_file_info fi_copy = *fi;
 
@@ -832,9 +865,15 @@ struct SnFuseServer::Impl {
       return;
     }
 
+    // Copy libfuse worker receive buffer before returning because
+    // fuse_session_loop_mt reuses the thread's fbuf immediately once OpWrite
+    // returns while WriteAsync runs asynchronously on CoreReactor.
+    auto owned = std::make_shared<std::vector<uint8_t>>(
+        reinterpret_cast<const uint8_t*>(buf),
+        reinterpret_cast<const uint8_t*>(buf) + size);
     self->engine->WriteAsync(
-        ino, static_cast<uint64_t>(off), buf, static_cast<uint32_t>(size), wf,
-        [req, size](int rc) {
+        ino, static_cast<uint64_t>(off), owned->data(),
+        static_cast<uint32_t>(size), wf, [req, size, owned](int rc) {
           if (rc != 0) {
             ReplyErr(req, rc);
             return;
