@@ -48,6 +48,10 @@
 #include "common/blockaccess/daos/daos_common.h"
 
 DEFINE_string(role, "coordinator", "coordinator | t9_worker | bench_worker");
+DEFINE_string(external_uds, "",
+              "Connect to an external running dingofs_sn_daemon UDS instead of "
+              "spawning an in-process daemon");
+DEFINE_string(file_prefix, "", "Prefix for created benchmark files");
 DEFINE_string(pool, "tank", "DAOS pool name");
 DEFINE_string(cont, "", "DAOS container UUID or name");
 DEFINE_string(mode, "all", "all | t9 | latency | bench");
@@ -474,8 +478,14 @@ bool RunLiveLatency(const std::string& uds_path) {
   if (sdk.Connect() != 0) return false;
 
   uint32_t rfd = 0, wfd = 0;
-  if (sdk.Create(kRootIno, "lat_r4k", 0644, O_RDWR, &rfd) != 0) return false;
-  if (sdk.Create(kRootIno, "lat_w4k", 0644, O_RDWR, &wfd) != 0) return false;
+  if (sdk.Create(kRootIno, FLAGS_file_prefix + "lat_r4k", 0644, O_RDWR, &rfd) !=
+      0) {
+    return false;
+  }
+  if (sdk.Create(kRootIno, FLAGS_file_prefix + "lat_w4k", 0644, O_RDWR, &wfd) !=
+      0) {
+    return false;
+  }
 
   ShmBuf buf{};
   if (sdk.AllocShm(1048576, &buf) != 0) return false;
@@ -557,40 +567,78 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
   std::vector<Ino> inos_4k(nclients * kFilesPerWorker, 0);
   std::vector<Ino> inos_1m(nclients * kFilesPerWorker, 0);
   std::vector<uint8_t> seed(1048576, 0x77);
+  ShmBuf seed_shm{};
+  if (engine == nullptr) {
+    if (setup_sdk.AllocShm(1048576, &seed_shm) != 0) return false;
+    std::memset(seed_shm.ptr, 0x77, 1048576);
+  }
   for (uint32_t i = 0; i < nclients * kFilesPerWorker; ++i) {
     uint32_t fd = 0;
     Attr a4{};
-    if (setup_sdk.Create(kRootIno, "bench4k_" + std::to_string(i), 0644,
-                         O_RDWR, &fd, &a4) != 0) {
+    if (setup_sdk.Create(kRootIno,
+                         FLAGS_file_prefix + "bench4k_" + std::to_string(i),
+                         0644, O_RDWR, &fd, &a4) != 0) {
+      if (seed_shm.Valid()) setup_sdk.FreeShm(seed_shm);
       return false;
     }
     inos_4k[i] = a4.ino;
-    setup_sdk.CloseFd(fd);
-    for (uint32_t k = 0; k < 16; ++k) {
-      ChunkEngine::WriteFlags wf;
-      wf.o_direct = true;
-      if (engine->Write(a4.ino, k * 4096ULL, seed.data(), 4096, wf) != 0) {
+    if (engine != nullptr) {
+      setup_sdk.CloseFd(fd);
+      for (uint32_t k = 0; k < 16; ++k) {
+        ChunkEngine::WriteFlags wf;
+        wf.o_direct = true;
+        if (engine->Write(a4.ino, k * 4096ULL, seed.data(), 4096, wf) != 0) {
+          return false;
+        }
+      }
+      if (engine->Fsync(a4.ino) != 0) return false;
+    } else {
+      for (uint32_t k = 0; k < 16; ++k) {
+        if (setup_sdk.PwriteShm(fd, k * 4096ULL, seed_shm, 4096, true) != 0) {
+          setup_sdk.FreeShm(seed_shm);
+          return false;
+        }
+      }
+      if (setup_sdk.Fsync(fd) != 0 || setup_sdk.CloseFd(fd) != 0) {
+        setup_sdk.FreeShm(seed_shm);
         return false;
       }
     }
-    if (engine->Fsync(a4.ino) != 0) return false;
 
     Attr a1{};
-    if (setup_sdk.Create(kRootIno, "bench1m_" + std::to_string(i), 0644,
-                         O_RDWR, &fd, &a1) != 0) {
+    if (setup_sdk.Create(kRootIno,
+                         FLAGS_file_prefix + "bench1m_" + std::to_string(i),
+                         0644, O_RDWR, &fd, &a1) != 0) {
+      if (seed_shm.Valid()) setup_sdk.FreeShm(seed_shm);
       return false;
     }
     inos_1m[i] = a1.ino;
-    setup_sdk.CloseFd(fd);
-    for (uint32_t m = 0; m < 16; ++m) {
-      ChunkEngine::WriteFlags wf;
-      wf.o_direct = true;
-      if (engine->Write(a1.ino, m * 1048576ULL, seed.data(), 1048576, wf) != 0) {
+    if (engine != nullptr) {
+      setup_sdk.CloseFd(fd);
+      for (uint32_t m = 0; m < 16; ++m) {
+        ChunkEngine::WriteFlags wf;
+        wf.o_direct = true;
+        if (engine->Write(a1.ino, m * 1048576ULL, seed.data(), 1048576, wf) !=
+            0) {
+          return false;
+        }
+      }
+      if (engine->Fsync(a1.ino) != 0) return false;
+    } else {
+      for (uint32_t m = 0; m < 16; ++m) {
+        if (setup_sdk.PwriteShm(fd, m * 1048576ULL, seed_shm, 1048576, true) !=
+            0) {
+          setup_sdk.FreeShm(seed_shm);
+          return false;
+        }
+      }
+      if (setup_sdk.Fsync(fd) != 0 || setup_sdk.CloseFd(fd) != 0) {
+        setup_sdk.FreeShm(seed_shm);
         return false;
       }
     }
-    if (engine->Fsync(a1.ino) != 0) return false;
   }
+  if (seed_shm.Valid()) setup_sdk.FreeShm(seed_shm);
   setup_sdk.Close();
 
   auto run_op = [&](const std::string& op, uint32_t io_sz,
@@ -724,6 +772,25 @@ int main(int argc, char** argv) {
   }
   if (FLAGS_role == "bench_worker") {
     return dingofs::client::sn::RunBenchWorker();
+  }
+
+  if (!FLAGS_external_uds.empty()) {
+    using namespace dingofs::client::sn;
+    char exe_buf[4096] = {};
+    ssize_t nexe = ::readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    const std::string exe_path =
+        (nexe > 0) ? std::string(exe_buf, static_cast<size_t>(nexe))
+                   : argv[0];
+    bool ok = true;
+    if (FLAGS_mode == "all" || FLAGS_mode == "latency") {
+      ok &= RunLiveLatency(FLAGS_external_uds);
+    }
+    if (ok && (FLAGS_mode == "all" || FLAGS_mode == "bench")) {
+      ok &= RunLiveBench(exe_path, FLAGS_external_uds, nullptr);
+    }
+    std::printf("SN_LIVE_DONE mode=%s status=%s\n", FLAGS_mode.c_str(),
+                ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
   }
 
   if (FLAGS_cont.empty()) {
