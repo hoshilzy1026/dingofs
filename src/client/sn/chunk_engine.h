@@ -54,6 +54,7 @@ class ChunkEngine {
     size_t max_inflight_writes_per_chunk{64};
     uint32_t writeslice_batch_max_slices{64};
     uint32_t writeslice_batch_delay_us{0};
+    bool enable_daos_range_get{true};
     uint64_t writeslice_retry_deadline_ms{60000};
     uint64_t writeslice_arbitration_deadline_ms{120000};
     uint32_t max_uncertain_meta_retries{8};

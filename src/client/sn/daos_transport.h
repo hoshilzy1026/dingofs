@@ -42,9 +42,14 @@ class IDaosTransport {
                         const blockaccess::DaosKeyRoute& route,
                         const void* data, uint32_t len, DaosDoneFn cb,
                         void* ctx) = 0;
-  virtual int SubmitGet(unsigned shard_id,
-                        const blockaccess::DaosKeyRoute& route, void* buf,
-                        uint32_t len, DaosDoneFn cb, void* ctx) = 0;
+  virtual int SubmitGetRange(unsigned shard_id,
+                             const blockaccess::DaosKeyRoute& route,
+                             uint32_t offset, void* buf, uint32_t len,
+                             DaosDoneFn cb, void* ctx) = 0;
+  int SubmitGet(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
+                void* buf, uint32_t len, DaosDoneFn cb, void* ctx) {
+    return SubmitGetRange(shard_id, route, 0, buf, len, cb, ctx);
+  }
   virtual int SubmitPunch(unsigned shard_id,
                           const blockaccess::DaosKeyRoute& route, DaosDoneFn cb,
                           void* ctx) = 0;

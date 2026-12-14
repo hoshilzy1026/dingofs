@@ -214,10 +214,10 @@ int MockDaosTransport::SubmitPut(unsigned shard_id,
   return 0;
 }
 
-int MockDaosTransport::SubmitGet(unsigned shard_id,
-                                 const blockaccess::DaosKeyRoute& route,
-                                 void* buf, uint32_t len, DaosDoneFn cb,
-                                 void* ctx) {
+int MockDaosTransport::SubmitGetRange(unsigned shard_id,
+                                      const blockaccess::DaosKeyRoute& route,
+                                      uint32_t offset, void* buf, uint32_t len,
+                                      DaosDoneFn cb, void* ctx) {
   MockPoller* poller = PollerFor(shard_id);
   if (poller == nullptr) {
     return -ENODEV;
@@ -231,6 +231,7 @@ int MockDaosTransport::SubmitGet(unsigned shard_id,
   op.kind = OpKind::kGet;
   op.key = key;
   op.read_buf = buf;
+  op.offset = offset;
   op.len = len;
   op.injected_rc = err_rc;
   op.ready_ns = NowNs() + delay_us * 1000ULL;
@@ -349,13 +350,13 @@ void MockDaosTransport::ExecuteOp(PendingOp& op, int* out_rc,
         return;
       }
       const auto& val = it->second;
-      if (val.size() < op.len) {
-        *out_rc = -EIO;
+      if (op.offset > val.size() || op.len > val.size() - op.offset) {
+        *out_rc = kErrBlockMissing;
         *out_bytes = 0;
         return;
       }
       if (op.len > 0 && op.read_buf != nullptr) {
-        std::memcpy(op.read_buf, val.data(), op.len);
+        std::memcpy(op.read_buf, val.data() + op.offset, op.len);
       }
       *out_rc = 0;
       *out_bytes = op.len;

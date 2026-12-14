@@ -50,9 +50,9 @@ class MockDaosTransport final : public IDaosTransport {
   int SubmitPut(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
                 const void* data, uint32_t len, DaosDoneFn cb,
                 void* ctx) override;
-  int SubmitGet(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
-                void* buf, uint32_t len, DaosDoneFn cb,
-                void* ctx) override;
+  int SubmitGetRange(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
+                     uint32_t offset, void* buf, uint32_t len, DaosDoneFn cb,
+                     void* ctx) override;
   int SubmitPunch(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
                   DaosDoneFn cb, void* ctx) override;
 
@@ -88,6 +88,7 @@ class MockDaosTransport final : public IDaosTransport {
     BlockKeyTuple key;
     std::vector<uint8_t> write_data;
     void* read_buf{nullptr};
+    uint32_t offset{0};
     uint32_t len{0};
     int injected_rc{0};
     uint64_t ready_ns{0};

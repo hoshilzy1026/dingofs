@@ -236,6 +236,7 @@ int RunBenchWorker() {
   }
 
   const bool is_write = (FLAGS_bench_op == "W4K" || FLAGS_bench_op == "W1M");
+  const bool is_ec_4k = (FLAGS_bench_op == "R4K_EC");
   const uint32_t io_sz =
       (FLAGS_bench_op == "R1M" || FLAGS_bench_op == "W1M") ? 1048576U : 4096U;
   const uint32_t qd = std::max<uint32_t>(1, FLAGS_bench_qd);
@@ -308,9 +309,13 @@ int RunBenchWorker() {
           if (cur >= FLAGS_bench_ops) break;
           idx = cur;
         }
-        const uint32_t wfd = fds[idx % fds.size()];
-        const uint64_t off =
-            (idx % prefill_blks) * static_cast<uint64_t>(io_sz);
+        const uint32_t f_slot = static_cast<uint32_t>(idx % fds.size());
+        const uint32_t wfd = fds[f_slot];
+        const uint32_t page_idx =
+            is_ec_4k
+                ? static_cast<uint32_t>((idx * 37ULL + q * 13ULL) & 255ULL)
+                : static_cast<uint32_t>(idx % prefill_blks);
+        const uint64_t off = page_idx * static_cast<uint64_t>(io_sz);
         const uint64_t s0 = NowNs();
         int rc = 0;
         if (is_write) {
@@ -319,6 +324,22 @@ int RunBenchWorker() {
           uint32_t rb = 0;
           rc = sdk.PreadShm(wfd, off, bufs[q], io_sz, &rb);
           if (rc == 0 && rb != io_sz) rc = -EIO;
+          if (rc == 0 && is_ec_4k) {
+            const uint8_t exp = static_cast<uint8_t>(
+                ((page_idx * 17U) ^ (FLAGS_worker_id * 31U + f_slot + 0x5AU)) &
+                0xFFU);
+            const auto* p = static_cast<const uint8_t*>(bufs[q].ptr);
+            if (p[0] != exp || p[2047] != exp || p[4095] != exp) {
+              rc = -EIO;
+            } else if (qd == 1) {
+              for (uint32_t k = 0; k < 4096; ++k) {
+                if (p[k] != exp) {
+                  rc = -EIO;
+                  break;
+                }
+              }
+            }
+          }
         }
         const uint64_t dt = NowNs() - s0;
         if (rc == 0) {
@@ -637,6 +658,23 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
         }
       }
       if (engine->Fsync(a4.ino) != 0) return false;
+    } else if (FLAGS_only_op == "R4K_EC") {
+      const uint32_t w_id = i / kFilesPerWorker;
+      const uint32_t f_slot = i % kFilesPerWorker;
+      auto* dst = static_cast<uint8_t*>(seed_shm.ptr);
+      for (uint32_t p = 0; p < 256; ++p) {
+        const uint8_t val = static_cast<uint8_t>(
+            ((p * 17U) ^ (w_id * 31U + f_slot + 0x5AU)) & 0xFFU);
+        std::memset(dst + p * 4096U, val, 4096);
+      }
+      if (setup_sdk.PwriteShm(fd, 0, seed_shm, 1048576, true) != 0) {
+        setup_sdk.FreeShm(seed_shm);
+        return false;
+      }
+      if (setup_sdk.Fsync(fd) != 0 || setup_sdk.CloseFd(fd) != 0) {
+        setup_sdk.FreeShm(seed_shm);
+        return false;
+      }
     } else {
       for (uint32_t k = 0; k < prefill_blks; ++k) {
         if (setup_sdk.PwriteShm(fd, k * 4096ULL, seed_shm, 4096, true) != 0) {
@@ -845,6 +883,10 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
   }
   if (ok && (FLAGS_only_op.empty() || FLAGS_only_op == "W4K")) {
     ok = ok && run_repeated("W4K", 4096, inos_4k, FLAGS_ops_per_client,
+                            FLAGS_client_qd_4k);
+  }
+  if (ok && FLAGS_only_op == "R4K_EC") {
+    ok = ok && run_repeated("R4K_EC", 4096, inos_4k, FLAGS_ops_per_client,
                             FLAGS_client_qd_4k);
   }
   if (ok && FLAGS_bw_ops_per_client > 0) {

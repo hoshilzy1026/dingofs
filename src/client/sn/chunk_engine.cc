@@ -1869,7 +1869,11 @@ void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
     const uint32_t in_blk = slice_off % cfg.block_size;
     const uint32_t b_full =
         std::min(cfg.block_size, last.size - b_idx * cfg.block_size);
-    if (in_blk == 0 && valid_len == b_full) {
+    const bool single_blk_ok =
+        (in_blk == 0 && valid_len == b_full) ||
+        (cfg.enable_daos_range_get && in_blk <= b_full &&
+         valid_len <= b_full - in_blk);
+    if (single_blk_ok) {
       ++ss.read_ops;
       FastReadCtx* fctx = ss.AcquireFastReadCtx();
       fctx->impl = this;
@@ -1885,8 +1889,8 @@ void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
       fctx->trace = trace;
       const auto route = blockaccess::RouteDaosBlock(
           last.id, b_idx, b_full, cfg.daos_opts);
-      const int grc = runtime->Transport()->SubmitGet(
-          shard_id, route, dst, b_full, FastReadDone, fctx);
+      const int grc = runtime->Transport()->SubmitGetRange(
+          shard_id, route, in_blk, dst, valid_len, FastReadDone, fctx);
       if (grc != 0) {
         ss.ReleaseFastReadCtx(fctx);
         raw_cb(raw_ctx, grc, 0);
@@ -2015,7 +2019,11 @@ void ChunkEngine::Impl::ReadFromLoadedView(ShardState& ss, ChunkState& chunk,
       const uint32_t in_blk = slice_off % cfg.block_size;
       const uint32_t b_full =
           std::min(cfg.block_size, last.size - b_idx * cfg.block_size);
-      if (in_blk == 0 && valid_len == b_full) {
+      const bool single_blk_ok =
+          (in_blk == 0 && valid_len == b_full) ||
+          (cfg.enable_daos_range_get && in_blk <= b_full &&
+           valid_len <= b_full - in_blk);
+      if (single_blk_ok) {
         FastReadCtx* fctx = ss.AcquireFastReadCtx();
         fctx->impl = this;
         fctx->shard_id = shard_id;
@@ -2029,8 +2037,8 @@ void ChunkEngine::Impl::ReadFromLoadedView(ShardState& ss, ChunkState& chunk,
         fctx->trace = trace;
         const auto route = blockaccess::RouteDaosBlock(
             last.id, b_idx, b_full, cfg.daos_opts);
-        const int grc = runtime->Transport()->SubmitGet(
-            shard_id, route, dst, b_full, FastReadDone, fctx);
+        const int grc = runtime->Transport()->SubmitGetRange(
+            shard_id, route, in_blk, dst, valid_len, FastReadDone, fctx);
         if (grc != 0) {
           ReadCb err_cb = std::move(fctx->cb);
           ss.ReleaseFastReadCtx(fctx);
@@ -2228,18 +2236,22 @@ void ChunkEngine::Impl::ReadFromLoadedView(ShardState& ss, ChunkState& chunk,
       preq->dst_off = p.dst_off;
       preq->copy_len = p.copy_len;
       void* target_buf = nullptr;
-      const uint32_t fetch_len = p.block_size;
-      if (p.in_block_off == 0 && p.copy_len == p.block_size) {
+      uint32_t fetch_off = 0;
+      uint32_t fetch_len = p.block_size;
+      if (cfg.enable_daos_range_get ||
+          (p.in_block_off == 0 && p.copy_len == p.block_size)) {
         preq->direct_dst = true;
         target_buf = dst + p.dst_off;
+        fetch_off = p.in_block_off;
+        fetch_len = p.copy_len;
       } else {
         preq->bounce.resize(p.block_size);
         target_buf = preq->bounce.data();
       }
       const auto route = blockaccess::RouteDaosBlock(p.slice_id, p.block_idx,
                                                      p.block_size, cfg.daos_opts);
-      const int grc = runtime->Transport()->SubmitGet(
-          shard_id, route, target_buf, fetch_len,
+      const int grc = runtime->Transport()->SubmitGetRange(
+          shard_id, route, fetch_off, target_buf, fetch_len,
           [](void* raw, int rc, uint32_t) {
             std::unique_ptr<PieceReq> pr(static_cast<PieceReq*>(raw));
             ReadGather* g = pr->gather;

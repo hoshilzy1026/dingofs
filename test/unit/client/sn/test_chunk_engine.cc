@@ -1088,6 +1088,86 @@ TEST(ChunkEngineTest, WriteSliceBatchImmediateBypassOnFsyncMaxAndTruncate) {
   EXPECT_EQ(rb, 0U);
 }
 
+TEST(ChunkEngineTest, EcBlockSubRangeReadZeroBounceAndPatternIntegrity) {
+  // chunk_size=4 MiB, block_size=1 MiB, full_stripe=256 KiB -> 1 MiB blocks
+  // route to EC_2P1G1. Verify sub-block 4K reads across cells & block boundary.
+  Harness h(4ULL * 1024ULL * 1024ULL, 1024U * 1024U);
+  const Ino ino = 1033;
+  ASSERT_EQ(h.engine->CreateFile(ino, 0), 0);
+
+  std::vector<uint8_t> two_mb(2U * 1024U * 1024U);
+  for (uint32_t p = 0; p < 512; ++p) {
+    std::memset(two_mb.data() + p * 4096U,
+                static_cast<int>((p * 17U) ^ 0xA5U), 4096);
+  }
+  ChunkEngine::WriteFlags wf;
+  wf.o_direct = true;
+  wf.o_sync = true;
+  ASSERT_EQ(h.engine->Write(ino, 0, two_mb.data(), two_mb.size(), wf), 0);
+  ASSERT_EQ(h.engine->Fsync(ino), 0);
+
+  // Drop local committed view and reload cleanly from MDS + DAOS.
+  h.engine->InvalidateLocalCachesForTest(ino);
+
+  for (uint32_t page : {0U, 1U, 31U, 32U, 64U, 129U, 255U, 256U, 511U}) {
+    std::vector<uint8_t> out(4096, 0);
+    uint32_t rb = 0;
+    ASSERT_EQ(h.engine->Read(ino, page * 4096ULL, out.data(), 4096, &rb), 0);
+    EXPECT_EQ(rb, 4096U);
+    EXPECT_EQ(out, Pattern(4096, static_cast<uint8_t>((page * 17U) ^ 0xA5U)));
+  }
+
+  // Second read hits raw single-block fast path with view already loaded.
+  for (uint32_t page : {3U, 127U, 254U, 300U}) {
+    std::vector<uint8_t> out(4096, 0);
+    uint32_t rb = 0;
+    ASSERT_EQ(h.engine->Read(ino, page * 4096ULL, out.data(), 4096, &rb), 0);
+    EXPECT_EQ(rb, 4096U);
+    EXPECT_EQ(out, Pattern(4096, static_cast<uint8_t>((page * 17U) ^ 0xA5U)));
+  }
+
+  // Cross-block 8K read spanning block 0 [1M-4K, 1M) and block 1 [1M, 1M+4K).
+  {
+    std::vector<uint8_t> out(8192, 0);
+    uint32_t rb = 0;
+    ASSERT_EQ(
+        h.engine->Read(ino, 1048576ULL - 4096ULL, out.data(), 8192, &rb), 0);
+    EXPECT_EQ(rb, 8192U);
+    EXPECT_EQ(std::memcmp(out.data(), two_mb.data() + 1048576ULL - 4096ULL,
+                          8192),
+              0);
+  }
+
+  // P0-8: Punching block 0 in DAOS must NOT silently zero-fill on range read.
+  std::latch rs_done(1);
+  std::vector<Slice> mds_slices;
+  h.meta->ReadSlice(ino, 0, 0, true,
+                    [&](int, uint64_t, const std::vector<Slice>& sl,
+                        const std::vector<SliceId>&) {
+                      mds_slices = sl;
+                      rs_done.count_down();
+                    });
+  rs_done.wait();
+  ASSERT_FALSE(mds_slices.empty());
+
+  blockaccess::DaosOptions dopts;
+  dopts.pool = "tank";
+  dopts.fs_id = 1;
+  dopts.ec_oclass = "EC_2P1G1";
+  dopts.ec_cell_sz = 65536;
+  dopts.full_stripe_bytes = 262144;
+  std::string err;
+  ASSERT_TRUE(blockaccess::NormalizeAndValidateDaosLayout(&dopts, &err)) << err;
+  const auto route0 = blockaccess::RouteDaosBlock(mds_slices.back().id, 0,
+                                                  1048576U, dopts);
+  ASSERT_TRUE(route0.use_ec);
+  SyncTransportPunch(h.runtime.get(), &h.transport, 0, route0);
+
+  std::vector<uint8_t> missing_out(4096, 0x7E);
+  uint32_t mrb = 0;
+  EXPECT_EQ(h.engine->Read(ino, 4096ULL, missing_out.data(), 4096, &mrb), -EIO);
+}
+
 }  // namespace
 }  // namespace sn
 }  // namespace client

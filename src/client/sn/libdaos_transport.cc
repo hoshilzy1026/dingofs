@@ -235,7 +235,7 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
       ReleaseSlot(slot);
       return -DER_NO_HDL;
     }
-    int rc = PrepareCommon(slot, route, OpKind::kPut, len, cb, ctx);
+    int rc = PrepareCommon(slot, route, OpKind::kPut, 0, len, cb, ctx);
     if (rc != 0) {
       ReleaseSlot(slot);
       return rc;
@@ -257,8 +257,8 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
     return 0;
   }
 
-  int SubmitGet(const blockaccess::DaosKeyRoute& route, void* buf, uint32_t len,
-                DaosDoneFn cb, void* ctx) {
+  int SubmitGetRange(const blockaccess::DaosKeyRoute& route, uint32_t offset,
+                     void* buf, uint32_t len, DaosDoneFn cb, void* ctx) {
     OpSlot* slot = AcquireSlot();
     if (slot == nullptr) {
       return -EAGAIN;
@@ -268,7 +268,7 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
       ReleaseSlot(slot);
       return -DER_NO_HDL;
     }
-    int rc = PrepareCommon(slot, route, OpKind::kGet, len, cb, ctx);
+    int rc = PrepareCommon(slot, route, OpKind::kGet, offset, len, cb, ctx);
     if (rc != 0) {
       ReleaseSlot(slot);
       return rc;
@@ -301,7 +301,7 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
       ReleaseSlot(slot);
       return -DER_NO_HDL;
     }
-    int rc = PrepareCommon(slot, route, OpKind::kPunch, 0, cb, ctx);
+    int rc = PrepareCommon(slot, route, OpKind::kPunch, 0, 0, cb, ctx);
     if (rc != 0) {
       ReleaseSlot(slot);
       return rc;
@@ -384,7 +384,8 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
   }
 
   int PrepareCommon(OpSlot* slot, const blockaccess::DaosKeyRoute& route,
-                    OpKind kind, uint32_t len, DaosDoneFn cb, void* ctx) {
+                    OpKind kind, uint32_t offset, uint32_t len, DaosDoneFn cb,
+                    void* ctx) {
     std::memset(&slot->ev, 0, sizeof(slot->ev));
     const int rc = daos_event_init(&slot->ev, eq_, nullptr);
     if (rc != 0) {
@@ -394,7 +395,7 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
     slot->akey_val = route.akey_u64;
     d_iov_set(&slot->dkey, &slot->dkey_val, sizeof(slot->dkey_val));
     d_iov_set(&slot->akey, &slot->akey_val, sizeof(slot->akey_val));
-    slot->recx.rx_idx = 0;
+    slot->recx.rx_idx = offset;
     slot->recx.rx_nr = len;
     slot->iod.iod_name = slot->akey;
     slot->iod.iod_type = DAOS_IOD_ARRAY;
@@ -635,13 +636,14 @@ int LibdaosTransport::SubmitPut(unsigned shard_id,
                            : -ENODEV;
 }
 
-int LibdaosTransport::SubmitGet(unsigned shard_id,
-                                const blockaccess::DaosKeyRoute& route,
-                                void* buf, uint32_t len, DaosDoneFn cb,
-                                void* ctx) {
+int LibdaosTransport::SubmitGetRange(unsigned shard_id,
+                                     const blockaccess::DaosKeyRoute& route,
+                                     uint32_t offset, void* buf, uint32_t len,
+                                     DaosDoneFn cb, void* ctx) {
   DaosEqPoller* poller = PollerFor(shard_id);
-  return poller != nullptr ? poller->SubmitGet(route, buf, len, cb, ctx)
-                           : -ENODEV;
+  return poller != nullptr
+             ? poller->SubmitGetRange(route, offset, buf, len, cb, ctx)
+             : -ENODEV;
 }
 
 int LibdaosTransport::SubmitPunch(unsigned shard_id,

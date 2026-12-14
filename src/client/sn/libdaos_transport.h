@@ -56,8 +56,9 @@ class LibdaosTransport final : public IDaosTransport {
   int SubmitPut(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
                 const void* data, uint32_t len, DaosDoneFn cb,
                 void* ctx) override;
-  int SubmitGet(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
-                void* buf, uint32_t len, DaosDoneFn cb, void* ctx) override;
+  int SubmitGetRange(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
+                     uint32_t offset, void* buf, uint32_t len, DaosDoneFn cb,
+                     void* ctx) override;
   int SubmitPunch(unsigned shard_id, const blockaccess::DaosKeyRoute& route,
                   DaosDoneFn cb, void* ctx) override;
 

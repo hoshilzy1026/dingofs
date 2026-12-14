@@ -412,6 +412,120 @@ TEST(SnRuntimeTest, InflightSlowOpDoesNotStallInLowLatencyOrPowerSaveN8_B2) {
   }
 }
 
+TEST(MockDaosTransportTest, SubmitGetRangeOffsetsAndBoundsP0_8) {
+  MockDaosTransport transport;
+  SnRuntime::Options opts;
+  opts.shards = 4;
+  opts.poll_mode = PollMode::kLowLatency;
+  SnRuntime rt(opts, &transport);
+  ASSERT_EQ(rt.Start(), 0);
+
+  blockaccess::DaosOptions dopts;
+  dopts.pool = "tank";
+  dopts.fs_id = 1;
+  dopts.ec_oclass = "EC_2P1G1";
+  dopts.ec_cell_sz = 65536;
+  dopts.full_stripe_bytes = 262144;
+  std::string err;
+  ASSERT_TRUE(blockaccess::NormalizeAndValidateDaosLayout(&dopts, &err)) << err;
+  const uint32_t full_blk = 1048576;
+  const auto route = blockaccess::RouteDaosBlock(77, 0, full_blk, dopts);
+  ASSERT_TRUE(route.use_ec);
+
+  std::vector<uint8_t> blk(full_blk);
+  for (uint32_t p = 0; p < 256; ++p) {
+    std::memset(blk.data() + p * 4096, static_cast<int>((p * 17U) ^ 0xA5U),
+                4096);
+  }
+
+  struct SyncOpState {
+    std::latch done{1};
+    int rc{-1};
+    uint32_t bytes{0};
+  };
+  auto done_cb = +[](void* ctx, int rc, uint32_t bytes) {
+    auto* st = static_cast<SyncOpState*>(ctx);
+    st->rc = rc;
+    st->bytes = bytes;
+    st->done.count_down();
+  };
+
+  SyncOpState put_st;
+  IoCtx put_w;
+  put_w.Reset();
+  put_w.user_ctx = &put_st;
+  struct PutCtx {
+    MockDaosTransport* tr;
+    blockaccess::DaosKeyRoute route;
+    const void* buf;
+    uint32_t len;
+    DaosDoneFn cb;
+    SyncOpState* st;
+  } pctx{&transport, route, blk.data(), full_blk, done_cb, &put_st};
+  put_w.user_ctx = &pctx;
+  put_w.run = [](blockcache::InboxWork* w) {
+    auto* c = static_cast<PutCtx*>(static_cast<IoCtx*>(w)->user_ctx);
+    int rc = c->tr->SubmitPut(0, c->route, c->buf, c->len, c->cb, c->st);
+    if (rc != 0) c->cb(c->st, rc, 0);
+  };
+  ASSERT_TRUE(rt.PostWork(0, &put_w));
+  put_st.done.wait();
+  ASSERT_EQ(put_st.rc, 0);
+
+  for (uint32_t p : {0U, 1U, 31U, 32U, 64U, 129U, 255U}) {
+    std::vector<uint8_t> out(4096, 0);
+    SyncOpState get_st;
+    struct GetCtx {
+      MockDaosTransport* tr;
+      blockaccess::DaosKeyRoute route;
+      uint32_t off;
+      void* buf;
+      uint32_t len;
+      DaosDoneFn cb;
+      SyncOpState* st;
+    } gctx{&transport, route, p * 4096U, out.data(), 4096U, done_cb, &get_st};
+    IoCtx get_w;
+    get_w.Reset();
+    get_w.user_ctx = &gctx;
+    get_w.run = [](blockcache::InboxWork* w) {
+      auto* c = static_cast<GetCtx*>(static_cast<IoCtx*>(w)->user_ctx);
+      int rc = c->tr->SubmitGetRange(0, c->route, c->off, c->buf, c->len,
+                                     c->cb, c->st);
+      if (rc != 0) c->cb(c->st, rc, 0);
+    };
+    ASSERT_TRUE(rt.PostWork(0, &get_w));
+    get_st.done.wait();
+    ASSERT_EQ(get_st.rc, 0);
+    ASSERT_EQ(get_st.bytes, 4096U);
+    std::vector<uint8_t> exp(4096, static_cast<uint8_t>((p * 17U) ^ 0xA5U));
+    EXPECT_EQ(out, exp);
+  }
+
+  // Out-of-bounds range must return kErrBlockMissing (never zero-fill).
+  std::vector<uint8_t> oob(4096, 0x11);
+  SyncOpState oob_st;
+  struct GetCtx2 {
+    MockDaosTransport* tr;
+    blockaccess::DaosKeyRoute route;
+    void* buf;
+    DaosDoneFn cb;
+    SyncOpState* st;
+  } octx{&transport, route, oob.data(), done_cb, &oob_st};
+  IoCtx oob_w;
+  oob_w.Reset();
+  oob_w.user_ctx = &octx;
+  oob_w.run = [](blockcache::InboxWork* w) {
+    auto* c = static_cast<GetCtx2*>(static_cast<IoCtx*>(w)->user_ctx);
+    int rc = c->tr->SubmitGetRange(0, c->route, 1048576U - 2048U, c->buf,
+                                   4096U, c->cb, c->st);
+    if (rc != 0) c->cb(c->st, rc, 0);
+  };
+  ASSERT_TRUE(rt.PostWork(0, &oob_w));
+  oob_st.done.wait();
+  EXPECT_EQ(oob_st.rc, kErrBlockMissing);
+  rt.Stop();
+}
+
 }  // namespace
 }  // namespace sn
 }  // namespace client
