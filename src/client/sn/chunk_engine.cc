@@ -160,7 +160,15 @@ struct ChunkEngine::Impl {
     bool loading_view{false};
     std::vector<std::function<void(int)>> view_waiters;
 
+    struct FlatSpan {
+      uint32_t end{0};
+      SliceId slice_id{0};
+      uint32_t data_off{0};
+      uint32_t slice_size{0};
+    };
+
     std::vector<Slice> committed_slices;
+    std::map<uint32_t, FlatSpan> flat_view;
     SeqNo next_write_seq{1};
     std::deque<PendingSlice> commit_q;
 
@@ -535,6 +543,23 @@ struct ChunkEngine::Impl {
   template <typename Fn>
   void PostMarkDirty(Ino ino, ChunkIdx idx, SeqNo seq, uint64_t write_end,
                      Fn&& on_enqueued);
+  enum class FlatLookup : uint8_t {
+    kHole = 0,
+    kSingleSpan = 1,
+    kMultiSpan = 2
+  };
+  static void ApplyCommittedSliceToFlatView(
+      std::map<uint32_t, ChunkState::FlatSpan>& fv, const Slice& s);
+  static void RebuildFlatView(ChunkState& cs);
+  static FlatLookup LookupSingleFlatSpan(
+      const std::map<uint32_t, ChunkState::FlatSpan>& fv, uint32_t q_start,
+      uint32_t q_end, uint32_t* span_start,
+      const ChunkState::FlatSpan** span_out);
+  bool TryFastSingleSpanRead(ShardState& ss, ChunkState& chunk, Ino ino,
+                             ChunkIdx idx, uint32_t chunk_off,
+                             uint32_t valid_len, uint8_t* dst, int attempt,
+                             ReadCb* cb, RawReadCb raw_cb, void* raw_ctx,
+                             IoTrace* trace, bool count_read_op);
   void ReadFromLoadedView(ShardState& ss, ChunkState& cs, Ino ino, ChunkIdx idx,
                           uint32_t chunk_off, uint32_t valid_len, uint8_t* dst,
                           int attempt, ReadCb cb, IoTrace* trace = nullptr);
@@ -1118,6 +1143,7 @@ void ChunkEngine::Impl::CompletePendingSliceBatch(ShardState& ss, ChunkState& cs
     SeqNo max_seq = 0;
     for (const Slice& s : cs.inflight_batch.slices) {
       cs.committed_slices.push_back(s);
+      ApplyCommittedSliceToFlatView(cs.flat_view, s);
     }
     if (ver > cs.mds_version) {
       cs.mds_version = ver;
@@ -1274,6 +1300,7 @@ void ChunkEngine::Impl::CompletePendingSliceBatch(ShardState& ss, ChunkState& cs
             }
             if (found == chunk.inflight_batch.slice_ids.size()) {
               chunk.committed_slices = slices;
+              RebuildFlatView(chunk);
               chunk.view_loaded = true;
               chunk.mds_version = rver;
               std::unordered_set<SliceId> ids(
@@ -1411,6 +1438,7 @@ void ChunkEngine::Impl::EnsureViewLoaded(ShardState& ss, ChunkState& cs,
           chunk.loading_view = false;
           if (rc == 0) {
             chunk.committed_slices = slices;
+            RebuildFlatView(chunk);
             chunk.mds_version = ver;
             chunk.view_loaded = true;
           }
@@ -1810,6 +1838,163 @@ void ChunkEngine::Impl::FastReadDone(void* raw, int rc, uint32_t) {
   }
 }
 
+void ChunkEngine::Impl::ApplyCommittedSliceToFlatView(
+    std::map<uint32_t, ChunkState::FlatSpan>& fv, const Slice& s) {
+  if (s.len == 0) return;
+  const uint32_t new_start = s.pos;
+  const uint32_t new_end = s.pos + s.len;
+  if (fv.empty() || fv.rbegin()->second.end <= new_start) {
+    if (!s.is_zero && s.id != 0) {
+      fv.emplace_hint(
+          fv.end(), new_start,
+          ChunkState::FlatSpan{new_end, s.id, s.off, s.size});
+    }
+    return;
+  }
+
+  auto it = fv.upper_bound(new_start);
+  if (it != fv.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.end > new_start) {
+      it = prev;
+    }
+  }
+  while (it != fv.end() && it->first < new_end) {
+    const uint32_t cur_start = it->first;
+    const ChunkState::FlatSpan cur = it->second;
+    if (cur.end <= new_start) {
+      ++it;
+      continue;
+    }
+    const bool has_left = (cur_start < new_start);
+    const bool has_right = (cur.end > new_end);
+    if (has_left && has_right) {
+      it->second.end = new_start;
+      const uint32_t right_shift = new_end - cur_start;
+      fv.emplace_hint(
+          std::next(it), new_end,
+          ChunkState::FlatSpan{cur.end, cur.slice_id,
+                               cur.data_off + right_shift, cur.slice_size});
+      break;
+    }
+    if (has_left) {
+      it->second.end = new_start;
+      ++it;
+    } else if (has_right) {
+      const uint32_t right_shift = new_end - cur_start;
+      auto next_it = fv.erase(it);
+      fv.emplace_hint(
+          next_it, new_end,
+          ChunkState::FlatSpan{cur.end, cur.slice_id,
+                               cur.data_off + right_shift, cur.slice_size});
+      break;
+    } else {
+      it = fv.erase(it);
+    }
+  }
+
+  if (!s.is_zero && s.id != 0) {
+    fv.emplace(new_start,
+               ChunkState::FlatSpan{new_end, s.id, s.off, s.size});
+  }
+}
+
+void ChunkEngine::Impl::RebuildFlatView(ChunkState& cs) {
+  cs.flat_view.clear();
+  for (const Slice& s : cs.committed_slices) {
+    ApplyCommittedSliceToFlatView(cs.flat_view, s);
+  }
+}
+
+ChunkEngine::Impl::FlatLookup ChunkEngine::Impl::LookupSingleFlatSpan(
+    const std::map<uint32_t, ChunkState::FlatSpan>& fv, uint32_t q_start,
+    uint32_t q_end, uint32_t* span_start,
+    const ChunkState::FlatSpan** span_out) {
+  auto it = fv.upper_bound(q_start);
+  if (it != fv.begin()) {
+    auto prev = std::prev(it);
+    if (prev->second.end > q_start) {
+      if (prev->second.end >= q_end) {
+        *span_start = prev->first;
+        *span_out = &prev->second;
+        return FlatLookup::kSingleSpan;
+      }
+      return FlatLookup::kMultiSpan;
+    }
+  }
+  if (it == fv.end() || it->first >= q_end) {
+    return FlatLookup::kHole;
+  }
+  return FlatLookup::kMultiSpan;
+}
+
+bool ChunkEngine::Impl::TryFastSingleSpanRead(
+    ShardState& ss, ChunkState& chunk, Ino ino, ChunkIdx idx,
+    uint32_t chunk_off, uint32_t valid_len, uint8_t* dst, int attempt,
+    ReadCb* cb, RawReadCb raw_cb, void* raw_ctx, IoTrace* trace,
+    bool count_read_op) {
+  uint32_t sp_start = 0;
+  const ChunkState::FlatSpan* sp = nullptr;
+  const FlatLookup lk = LookupSingleFlatSpan(
+      chunk.flat_view, chunk_off, chunk_off + valid_len, &sp_start, &sp);
+  if (lk == FlatLookup::kHole) {
+    if (count_read_op) ++ss.read_ops;
+    std::memset(dst, 0, valid_len);
+    if (trace != nullptr) trace->t3_daos_done_ns = SteadyNs();
+    if (raw_cb != nullptr) {
+      raw_cb(raw_ctx, 0, valid_len);
+    } else if (cb != nullptr && *cb) {
+      ReadCb c = std::move(*cb);
+      c(0, valid_len);
+    }
+    return true;
+  }
+  if (lk != FlatLookup::kSingleSpan) {
+    return false;
+  }
+  const uint32_t slice_off = sp->data_off + (chunk_off - sp_start);
+  const uint32_t b_idx = slice_off / cfg.block_size;
+  const uint32_t in_blk = slice_off % cfg.block_size;
+  const uint32_t b_full =
+      std::min(cfg.block_size, sp->slice_size - b_idx * cfg.block_size);
+  const bool single_blk_ok =
+      (in_blk == 0 && valid_len == b_full) ||
+      (cfg.enable_daos_range_get && in_blk <= b_full &&
+       valid_len <= b_full - in_blk);
+  if (!single_blk_ok) {
+    return false;
+  }
+
+  if (count_read_op) ++ss.read_ops;
+  FastReadCtx* fctx = ss.AcquireFastReadCtx();
+  fctx->impl = this;
+  fctx->shard_id = ss.shard_id;
+  fctx->ino = ino;
+  fctx->idx = idx;
+  fctx->chunk_off = chunk_off;
+  fctx->valid_len = valid_len;
+  fctx->dst = dst;
+  fctx->attempt = attempt;
+  fctx->cb = (cb != nullptr) ? std::move(*cb) : ReadCb{};
+  fctx->raw_cb = raw_cb;
+  fctx->raw_ctx = raw_ctx;
+  fctx->trace = trace;
+  const auto route = blockaccess::RouteDaosBlock(
+      sp->slice_id, b_idx, b_full, cfg.daos_opts);
+  const int grc = runtime->Transport()->SubmitGetRange(
+      ss.shard_id, route, in_blk, dst, valid_len, FastReadDone, fctx);
+  if (grc != 0) {
+    ReadCb err_cb = std::move(fctx->cb);
+    ss.ReleaseFastReadCtx(fctx);
+    if (raw_cb != nullptr) {
+      raw_cb(raw_ctx, grc, 0);
+    } else if (err_cb) {
+      err_cb(grc, 0);
+    }
+  }
+  return true;
+}
+
 void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
                                               ChunkIdx idx, uint32_t chunk_off,
                                               uint32_t read_len, uint8_t* dst,
@@ -1854,49 +2039,10 @@ void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
     fallback();
     return;
   }
-  if (cs.committed_slices.empty()) {
-    ++ss.read_ops;
-    std::memset(dst, 0, valid_len);
-    if (trace != nullptr) trace->t3_daos_done_ns = SteadyNs();
-    raw_cb(raw_ctx, 0, valid_len);
+  if (TryFastSingleSpanRead(ss, cs, ino, idx, chunk_off, valid_len, dst, 0,
+                            nullptr, raw_cb, raw_ctx, trace,
+                            /*count_read_op=*/true)) {
     return;
-  }
-  const Slice& last = cs.committed_slices.back();
-  if (!last.is_zero && last.id != 0 && last.pos <= chunk_off &&
-      chunk_off + valid_len <= last.pos + last.len) {
-    const uint32_t slice_off = last.off + (chunk_off - last.pos);
-    const uint32_t b_idx = slice_off / cfg.block_size;
-    const uint32_t in_blk = slice_off % cfg.block_size;
-    const uint32_t b_full =
-        std::min(cfg.block_size, last.size - b_idx * cfg.block_size);
-    const bool single_blk_ok =
-        (in_blk == 0 && valid_len == b_full) ||
-        (cfg.enable_daos_range_get && in_blk <= b_full &&
-         valid_len <= b_full - in_blk);
-    if (single_blk_ok) {
-      ++ss.read_ops;
-      FastReadCtx* fctx = ss.AcquireFastReadCtx();
-      fctx->impl = this;
-      fctx->shard_id = shard_id;
-      fctx->ino = ino;
-      fctx->idx = idx;
-      fctx->chunk_off = chunk_off;
-      fctx->valid_len = valid_len;
-      fctx->dst = dst;
-      fctx->attempt = 0;
-      fctx->raw_cb = raw_cb;
-      fctx->raw_ctx = raw_ctx;
-      fctx->trace = trace;
-      const auto route = blockaccess::RouteDaosBlock(
-          last.id, b_idx, b_full, cfg.daos_opts);
-      const int grc = runtime->Transport()->SubmitGetRange(
-          shard_id, route, in_blk, dst, valid_len, FastReadDone, fctx);
-      if (grc != 0) {
-        ss.ReleaseFastReadCtx(fctx);
-        raw_cb(raw_ctx, grc, 0);
-      }
-      return;
-    }
   }
   fallback();
 }
@@ -2005,47 +2151,10 @@ void ChunkEngine::Impl::ReadFromLoadedView(ShardState& ss, ChunkState& chunk,
                                            IoTrace* trace) {
   const unsigned shard_id = ss.shard_id;
   if (chunk.commit_q.empty()) {
-    if (chunk.committed_slices.empty()) {
-      std::memset(dst, 0, valid_len);
-      if (trace != nullptr) trace->t3_daos_done_ns = SteadyNs();
-      cb(0, valid_len);
+    if (TryFastSingleSpanRead(ss, chunk, ino, idx, chunk_off, valid_len, dst,
+                              attempt, &cb, nullptr, nullptr, trace,
+                              /*count_read_op=*/false)) {
       return;
-    }
-    const Slice& last = chunk.committed_slices.back();
-    if (!last.is_zero && last.id != 0 && last.pos <= chunk_off &&
-        chunk_off + valid_len <= last.pos + last.len) {
-      const uint32_t slice_off = last.off + (chunk_off - last.pos);
-      const uint32_t b_idx = slice_off / cfg.block_size;
-      const uint32_t in_blk = slice_off % cfg.block_size;
-      const uint32_t b_full =
-          std::min(cfg.block_size, last.size - b_idx * cfg.block_size);
-      const bool single_blk_ok =
-          (in_blk == 0 && valid_len == b_full) ||
-          (cfg.enable_daos_range_get && in_blk <= b_full &&
-           valid_len <= b_full - in_blk);
-      if (single_blk_ok) {
-        FastReadCtx* fctx = ss.AcquireFastReadCtx();
-        fctx->impl = this;
-        fctx->shard_id = shard_id;
-        fctx->ino = ino;
-        fctx->idx = idx;
-        fctx->chunk_off = chunk_off;
-        fctx->valid_len = valid_len;
-        fctx->dst = dst;
-        fctx->attempt = attempt;
-        fctx->cb = std::move(cb);
-        fctx->trace = trace;
-        const auto route = blockaccess::RouteDaosBlock(
-            last.id, b_idx, b_full, cfg.daos_opts);
-        const int grc = runtime->Transport()->SubmitGetRange(
-            shard_id, route, in_blk, dst, valid_len, FastReadDone, fctx);
-        if (grc != 0) {
-          ReadCb err_cb = std::move(fctx->cb);
-          ss.ReleaseFastReadCtx(fctx);
-          err_cb(grc, 0);
-        }
-        return;
-      }
     }
   }
 
@@ -2112,17 +2221,23 @@ void ChunkEngine::Impl::ReadFromLoadedView(ShardState& ss, ChunkState& chunk,
       segs.swap(next);
     };
 
-    for (const Slice& s : chunk.committed_slices) {
-      if (s.is_zero || s.id == 0) {
-        apply_layer(s.pos, s.len, CleanLayer{});
-      } else {
-        CleanLayer cl;
-        cl.kind = CleanLayer::Kind::kDaosSlice;
-        cl.data_off = s.off;
-        cl.slice_id = s.id;
-        cl.slice_size = s.size;
-        apply_layer(s.pos, s.len, cl);
+    const uint32_t q_end_chunk = chunk_off + valid_len;
+    auto fit = chunk.flat_view.upper_bound(chunk_off);
+    if (fit != chunk.flat_view.begin()) {
+      auto prev = std::prev(fit);
+      if (prev->second.end > chunk_off) {
+        fit = prev;
       }
+    }
+    for (; fit != chunk.flat_view.end() && fit->first < q_end_chunk; ++fit) {
+      const uint32_t sp_start = fit->first;
+      const ChunkState::FlatSpan& sp = fit->second;
+      CleanLayer cl;
+      cl.kind = CleanLayer::Kind::kDaosSlice;
+      cl.data_off = sp.data_off;
+      cl.slice_id = sp.slice_id;
+      cl.slice_size = sp.slice_size;
+      apply_layer(sp_start, sp.end - sp_start, cl);
     }
 
     for (const PendingSlice& ps : chunk.commit_q) {

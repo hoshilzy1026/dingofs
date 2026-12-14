@@ -1168,6 +1168,100 @@ TEST(ChunkEngineTest, EcBlockSubRangeReadZeroBounceAndPatternIntegrity) {
   EXPECT_EQ(h.engine->Read(ino, 4096ULL, missing_out.data(), 4096, &mrb), -EIO);
 }
 
+TEST(ChunkEngineTest, FlatViewOverlapsHolesAndManySlicesIntegrity) {
+  Harness h(4ULL * 1024ULL * 1024ULL, 1024U * 1024U);
+  const Ino ino = 1034;
+  ASSERT_EQ(h.engine->CreateFile(ino, 0), 0);
+
+  const uint32_t total_len = 256U * 4096U;
+  std::vector<uint8_t> oracle(total_len, 0);
+  ChunkEngine::WriteFlags wf;
+  wf.o_direct = true;
+  wf.o_sync = true;
+
+  auto write_and_record = [&](uint32_t off, uint32_t len, uint8_t val,
+                              bool direct_mode = true) {
+    std::vector<uint8_t> data(len, val);
+    ChunkEngine::WriteFlags flags;
+    flags.o_direct = direct_mode;
+    flags.o_sync = direct_mode;
+    ASSERT_EQ(h.engine->Write(ino, off, data.data(), len, flags), 0);
+    std::memcpy(oracle.data() + off, data.data(), len);
+  };
+
+  // 1) Write 256 sequential 4K O_DIRECT slices -> 256 spans in flat_view.
+  for (uint32_t i = 0; i < 256U; ++i) {
+    write_and_record(i * 4096U, 4096U, static_cast<uint8_t>((i * 13U) ^ 0x5A));
+  }
+  ASSERT_EQ(h.engine->Fsync(ino), 0);
+
+  // Fast-path O(log N) lookup across early/middle/last spans (both warm & reload).
+  for (int reload = 0; reload < 2; ++reload) {
+    if (reload == 1) h.engine->InvalidateLocalCachesForTest(ino);
+    for (uint32_t idx : {0U, 1U, 63U, 127U, 200U, 255U}) {
+      std::vector<uint8_t> out(4096, 0);
+      uint32_t rb = 0;
+      ASSERT_EQ(h.engine->Read(ino, idx * 4096ULL, out.data(), 4096, &rb), 0);
+      EXPECT_EQ(rb, 4096U);
+      EXPECT_EQ(std::memcmp(out.data(), oracle.data() + idx * 4096U, 4096), 0);
+    }
+  }
+
+  // 2) Exercise all 4 overlap topologies in ApplyCommittedSliceToFlatView:
+  //    a) Write 16K base slice [0, 16K) (covers 4 slices)
+  write_and_record(0U, 16384U, 0xA1);
+  //    b) Middle split (has_left && has_right): overwrite [4K, 12K)
+  write_and_record(4096U, 8192U, 0xB2);
+  //    c) Left overlap (has_left): overwrite [12K, 20K)
+  write_and_record(12288U, 8192U, 0xC3);
+  //    d) Right overlap (has_right): overwrite [2K, 6K)
+  write_and_record(2048U, 4096U, 0xD4);
+  //    e) Complete cover: overwrite [32K, 48K) over 4 adjacent 4K slices
+  write_and_record(32768U, 16384U, 0xE5);
+  ASSERT_EQ(h.engine->Fsync(ino), 0);
+
+  // 3) Punch hole [40K, 44K) inside the [32K, 48K) span (split with zero hole).
+  ASSERT_EQ(h.engine->Fallocate(ino, FallocateMode::kPunchHole, 40960U, 4096U), 0);
+  std::memset(oracle.data() + 40960U, 0, 4096U);
+
+  auto verify_regions = [&](bool expect_uncommitted_overlay) {
+    (void)expect_uncommitted_overlay;
+    struct Range { uint32_t off; uint32_t len; };
+    for (Range r : {
+             Range{0U, 2048U},     // single-span left slice remainder
+             Range{2048U, 4096U},  // single-span right-overlap overwrite
+             Range{8192U, 4096U},  // split middle slice
+             Range{12288U, 8192U}, // left-overlap overwrite
+             Range{32768U, 4096U}, // pre-hole span (single-span fast path)
+             Range{40960U, 4096U}, // pure hole -> zeros (kHole fast path)
+             Range{44032U, 4096U}, // post-hole span (single-span fast path)
+             Range{38912U, 8192U}, // multi-span crossing [38K, 46K) incl hole
+             Range{0U, 65536U},    // full sweep of first 64K
+         }) {
+      std::vector<uint8_t> out(r.len, 0x77);
+      uint32_t rb = 0;
+      ASSERT_EQ(h.engine->Read(ino, r.off, out.data(), r.len, &rb), 0);
+      EXPECT_EQ(rb, r.len);
+      EXPECT_EQ(std::memcmp(out.data(), oracle.data() + r.off, r.len), 0)
+          << "mismatch at off=" << r.off << " len=" << r.len;
+    }
+  };
+
+  verify_regions(false);
+  h.engine->InvalidateLocalCachesForTest(ino);
+  verify_regions(false);
+
+  // 4) Uncommitted buffered overlay (!commit_q.empty()) on top of flat_view.
+  write_and_record(4096U, 6144U, 0xF6, /*direct_mode=*/false);
+  write_and_record(40960U, 2048U, 0x99, /*direct_mode=*/false);
+  verify_regions(true);
+
+  ASSERT_EQ(h.engine->Fsync(ino), 0);
+  verify_regions(false);
+  h.engine->InvalidateLocalCachesForTest(ino);
+  verify_regions(false);
+}
+
 }  // namespace
 }  // namespace sn
 }  // namespace client
