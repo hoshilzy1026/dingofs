@@ -314,16 +314,20 @@ struct ChunkEngine::Impl {
     ChunkEngine::RawReadCb read_cb{nullptr};
     ChunkEngine::RawStatusCb write_cb{nullptr};
     IoTrace* trace{nullptr};
-    uint32_t next_idx{kNullPoolIdx};
+    std::atomic<uint32_t> next_idx{kNullPoolIdx};
   };
 
   Impl(Config c, SnRuntime* rt, IAsyncMeta* m)
-      : cfg(std::move(c)), runtime(rt), meta(m), raw_work_slots(kRawWorkPoolCap) {
+      : cfg(std::move(c)),
+        runtime(rt),
+        meta(m),
+        raw_work_slots(std::make_unique<RawIoWork[]>(kRawWorkPoolCap)) {
     for (size_t i = 0; i < kRawWorkPoolCap; ++i) {
       raw_work_slots[i].from_pool = true;
-      raw_work_slots[i].next_idx =
+      raw_work_slots[i].next_idx.store(
           (i + 1 < kRawWorkPoolCap) ? static_cast<uint32_t>(i + 1)
-                                    : kNullPoolIdx;
+                                    : kNullPoolIdx,
+          std::memory_order_relaxed);
     }
     raw_work_free_head.store(0ULL, std::memory_order_release);
   }
@@ -337,7 +341,8 @@ struct ChunkEngine::Impl {
         w->from_pool = false;
         return w;
       }
-      const uint32_t next = raw_work_slots[idx].next_idx;
+      const uint32_t next =
+          raw_work_slots[idx].next_idx.load(std::memory_order_relaxed);
       const uint64_t tag = (head >> 32) + 1ULL;
       const uint64_t desired = (tag << 32) | static_cast<uint64_t>(next);
       if (raw_work_free_head.compare_exchange_weak(
@@ -353,10 +358,11 @@ struct ChunkEngine::Impl {
       delete w;
       return;
     }
-    const uint32_t idx = static_cast<uint32_t>(w - raw_work_slots.data());
+    const uint32_t idx = static_cast<uint32_t>(w - raw_work_slots.get());
     uint64_t head = raw_work_free_head.load(std::memory_order_acquire);
     for (;;) {
-      w->next_idx = static_cast<uint32_t>(head & 0xFFFFFFFFULL);
+      w->next_idx.store(static_cast<uint32_t>(head & 0xFFFFFFFFULL),
+                        std::memory_order_relaxed);
       const uint64_t tag = (head >> 32) + 1ULL;
       const uint64_t desired = (tag << 32) | static_cast<uint64_t>(idx);
       if (raw_work_free_head.compare_exchange_weak(
@@ -558,7 +564,7 @@ struct ChunkEngine::Impl {
   IAsyncMeta* meta;
   InodePubTable pubs;
   std::vector<std::unique_ptr<ShardState>> shards;
-  std::vector<RawIoWork> raw_work_slots;
+  std::unique_ptr<RawIoWork[]> raw_work_slots;
   std::atomic<uint64_t> raw_work_free_head{0};
   std::atomic<bool> stopping{false};
   std::atomic<bool> self_fenced{false};
