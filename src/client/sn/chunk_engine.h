@@ -52,6 +52,8 @@ class ChunkEngine {
     uint32_t max_buffered_slice_bytes{1024U * 1024U};
     uint64_t buffered_flush_delay_ms{0};
     size_t max_inflight_writes_per_chunk{64};
+    uint32_t writeslice_batch_max_slices{64};
+    uint32_t writeslice_batch_delay_us{0};
     uint64_t writeslice_retry_deadline_ms{60000};
     uint64_t writeslice_arbitration_deadline_ms{120000};
     uint32_t max_uncertain_meta_retries{8};
@@ -121,6 +123,8 @@ class ChunkEngine {
     unsigned shard_id{0};
     uint64_t read_ops{0};
     uint64_t write_ops{0};
+    uint64_t writeslice_rpcs{0};
+    uint64_t writeslice_slices{0};
   };
   std::vector<ShardOpStats> GetAndResetShardStats(bool reset = false);
 

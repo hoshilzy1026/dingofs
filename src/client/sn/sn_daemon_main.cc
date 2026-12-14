@@ -93,6 +93,10 @@ DEFINE_uint32(busy_spin_us, 200,
               "Microsecond busy-spin window in SnDaemon dispatch loop before epoll sleep");
 DEFINE_uint32(max_sqes_per_poll, 32,
               "Max SQEs drained per session per dispatch round");
+DEFINE_uint32(writeslice_batch_max_slices, 64,
+              "Max contiguous uploaded slices packed per WriteSlice RPC");
+DEFINE_uint32(writeslice_batch_delay_us, 2000,
+              "Microsecond coalescing window for non-sync WriteSlice batching (0 disables)");
 DEFINE_int32(dispatch_cpu, -1,
              "CPU core to pin sn_dispatch thread (-1 for unpinned)");
 DEFINE_bool(trace_latency, false,
@@ -409,6 +413,8 @@ int main(int argc, char** argv) {
   ecfg.block_size = block_size_bytes;
   ecfg.direct_write_threshold = 256U * 1024U;
   ecfg.max_inflight_writes_per_chunk = 512;
+  ecfg.writeslice_batch_max_slices = FLAGS_writeslice_batch_max_slices;
+  ecfg.writeslice_batch_delay_us = FLAGS_writeslice_batch_delay_us;
 
   ChunkEngine engine(ecfg, &runtime, meta);
   if (engine.Init() != 0) {

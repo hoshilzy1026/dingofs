@@ -928,12 +928,15 @@ struct SnDaemon::Impl {
           trace_collector.DumpAndReset("PING_DUMP");
           auto st = engine->GetAndResetShardStats(true);
           uint64_t tot_r = 0, tot_w = 0;
+          uint64_t tot_ws_rpcs = 0, tot_ws_slices = 0;
           uint64_t min_ops = UINT64_MAX, max_ops = 0;
           std::string per;
           for (size_t i = 0; i < st.size(); ++i) {
             const uint64_t tot = st[i].read_ops + st[i].write_ops;
             tot_r += st[i].read_ops;
             tot_w += st[i].write_ops;
+            tot_ws_rpcs += st[i].writeslice_rpcs;
+            tot_ws_slices += st[i].writeslice_slices;
             if (tot < min_ops) min_ops = tot;
             if (tot > max_ops) max_ops = tot;
             if (i > 0) per += ",";
@@ -945,18 +948,30 @@ struct SnDaemon::Impl {
                                    ? static_cast<double>(max_ops) /
                                          static_cast<double>(min_ops)
                                    : 0.0;
+          const double avg_batch =
+              (tot_ws_rpcs > 0)
+                  ? static_cast<double>(tot_ws_slices) /
+                        static_cast<double>(tot_ws_rpcs)
+                  : 0.0;
           std::fprintf(stderr,
                        "SHARD_DIST read_total=%llu write_total=%llu "
-                       "min=%llu max=%llu max_min_ratio=%.2f per_shard=[%s]\n",
+                       "min=%llu max=%llu max_min_ratio=%.2f "
+                       "ws_rpcs=%llu ws_slices=%llu avg_batch=%.2f "
+                       "per_shard=[%s]\n",
                        static_cast<unsigned long long>(tot_r),
                        static_cast<unsigned long long>(tot_w),
                        static_cast<unsigned long long>(min_ops),
                        static_cast<unsigned long long>(max_ops), ratio,
-                       per.c_str());
+                       static_cast<unsigned long long>(tot_ws_rpcs),
+                       static_cast<unsigned long long>(tot_ws_slices),
+                       avg_batch, per.c_str());
           std::fflush(stderr);
           LOG(WARNING) << "SHARD_DIST read_total=" << tot_r
                        << " write_total=" << tot_w << " min=" << min_ops
                        << " max=" << max_ops << " max_min_ratio=" << ratio
+                       << " ws_rpcs=" << tot_ws_rpcs
+                       << " ws_slices=" << tot_ws_slices
+                       << " avg_batch=" << avg_batch
                        << " per_shard=[" << per << "]";
         } else if (sqe.aux32_a == 2) {
           trace_collector.Reset();

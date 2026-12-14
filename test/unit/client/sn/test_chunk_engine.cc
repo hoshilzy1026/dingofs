@@ -47,7 +47,9 @@ struct Harness {
   explicit Harness(uint64_t chunk_size = 1024ULL * 1024ULL,
                    uint32_t block_size = 64U * 1024U,
                    PollMode poll_mode = PollMode::kLowLatency,
-                   size_t max_inflight_chunk = 64) {
+                   size_t max_inflight_chunk = 64,
+                   uint32_t writeslice_batch_max = 64,
+                   uint32_t writeslice_batch_delay_us = 0) {
     MemoryAsyncMeta::Config mcfg;
     mcfg.chunk_size = chunk_size;
     mcfg.compacted_ttl_ms = 180000;
@@ -74,6 +76,8 @@ struct Harness {
     ecfg.direct_write_threshold = 256U * 1024U;
     ecfg.max_buffered_slice_bytes = 512U * 1024U;
     ecfg.max_inflight_writes_per_chunk = max_inflight_chunk;
+    ecfg.writeslice_batch_max_slices = writeslice_batch_max;
+    ecfg.writeslice_batch_delay_us = writeslice_batch_delay_us;
 
     engine = std::make_unique<ChunkEngine>(ecfg, runtime.get(), meta.get());
     EXPECT_EQ(engine->Init(), 0);
@@ -924,6 +928,164 @@ TEST(ChunkEngineTest, FsyncNoSameShardInline) {
   rs_done.wait();
   EXPECT_EQ(rsrc, 0);
   EXPECT_FALSE(slices.empty());
+}
+
+TEST(ChunkEngineTest, WriteSliceBatchCoalescingAndTimerFlush) {
+  Harness h(1024ULL * 1024ULL, 64U * 1024U, PollMode::kLowLatency, 64, 16,
+            25000);
+  const Ino ino = 1031;
+  ASSERT_EQ(h.engine->CreateFile(ino, 0), 0);
+
+  auto sum_ws = [&]() {
+    auto stats = h.engine->GetAndResetShardStats(false);
+    std::pair<uint64_t, uint64_t> tot{0, 0};
+    for (const auto& st : stats) {
+      tot.first += st.writeslice_rpcs;
+      tot.second += st.writeslice_slices;
+    }
+    return tot;
+  };
+
+  ChunkEngine::WriteFlags wf;
+  wf.o_direct = true;
+  wf.o_sync = false;
+  for (uint32_t i = 0; i < 10; ++i) {
+    auto data = Pattern(4096, static_cast<uint8_t>(0x30 + i));
+    ASSERT_EQ(h.engine->Write(ino, i * 8192ULL, data.data(), 4096, wf), 0);
+  }
+
+  // Red Line 1: overlay view sees all 10 writes immediately while WriteSlice is
+  // still coalescing in commit_q.
+  for (uint32_t i = 0; i < 10; ++i) {
+    std::vector<uint8_t> out(4096, 0);
+    uint32_t rb = 0;
+    ASSERT_EQ(h.engine->Read(ino, i * 8192ULL, out.data(), 4096, &rb), 0);
+    EXPECT_EQ(rb, 4096U);
+    EXPECT_EQ(out, Pattern(4096, static_cast<uint8_t>(0x30 + i)));
+  }
+  EXPECT_EQ(sum_ws().first, 0ULL);
+
+  // Wait for shard batch timer (25ms) to flush all 10 slices in a single RPC.
+  bool flushed = false;
+  for (int attempt = 0; attempt < 60; ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (sum_ws().second == 10ULL) {
+      flushed = true;
+      break;
+    }
+  }
+  ASSERT_TRUE(flushed);
+  const auto ws = sum_ws();
+  EXPECT_EQ(ws.first, 1ULL);
+  EXPECT_EQ(ws.second, 10ULL);
+
+  // Invalidate local caches (simulate remount) and verify durability via MDS.
+  h.engine->InvalidateLocalCachesForTest(ino);
+  for (uint32_t i = 0; i < 10; ++i) {
+    std::vector<uint8_t> out(4096, 0);
+    uint32_t rb = 0;
+    ASSERT_EQ(h.engine->Read(ino, i * 8192ULL, out.data(), 4096, &rb), 0);
+    EXPECT_EQ(rb, 4096U);
+    EXPECT_EQ(out, Pattern(4096, static_cast<uint8_t>(0x30 + i)));
+  }
+}
+
+TEST(ChunkEngineTest, WriteSliceBatchImmediateBypassOnFsyncMaxAndTruncate) {
+  Harness h(1024ULL * 1024ULL, 64U * 1024U, PollMode::kLowLatency, 64, 4,
+            5000000);
+  const Ino ino = 1032;
+  ASSERT_EQ(h.engine->CreateFile(ino, 0), 0);
+
+  auto sum_ws = [&]() {
+    auto stats = h.engine->GetAndResetShardStats(false);
+    std::pair<uint64_t, uint64_t> tot{0, 0};
+    for (const auto& st : stats) {
+      tot.first += st.writeslice_rpcs;
+      tot.second += st.writeslice_slices;
+    }
+    return tot;
+  };
+
+  ChunkEngine::WriteFlags wf_async;
+  wf_async.o_direct = true;
+  wf_async.o_sync = false;
+
+  // Subcase A: reaching max_batch (4) flushes immediately without waiting 5s.
+  const auto t0 = std::chrono::steady_clock::now();
+  for (uint32_t i = 0; i < 4; ++i) {
+    auto data = Pattern(4096, static_cast<uint8_t>(0x40 + i));
+    ASSERT_EQ(h.engine->Write(ino, i * 8192ULL, data.data(), 4096, wf_async),
+              0);
+  }
+  bool max_flushed = false;
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    if (sum_ws().second == 4ULL) {
+      max_flushed = true;
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(max_flushed);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count(),
+            500);
+  EXPECT_EQ(sum_ws().first, 1ULL);
+
+  // Subcase B: Fsync bypasses the 5s batch timer immediately.
+  const auto t1 = std::chrono::steady_clock::now();
+  for (uint32_t i = 4; i < 6; ++i) {
+    auto data = Pattern(4096, static_cast<uint8_t>(0x40 + i));
+    ASSERT_EQ(h.engine->Write(ino, i * 8192ULL, data.data(), 4096, wf_async),
+              0);
+  }
+  ASSERT_EQ(h.engine->Fsync(ino), 0);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t1)
+                .count(),
+            500);
+  EXPECT_EQ(sum_ws().second, 6ULL);
+
+  // Subcase C: O_SYNC bypasses the 5s batch timer immediately.
+  const auto t2 = std::chrono::steady_clock::now();
+  ChunkEngine::WriteFlags wf_sync;
+  wf_sync.o_direct = true;
+  wf_sync.o_sync = true;
+  auto sync_data = Pattern(4096, 0x77);
+  ASSERT_EQ(h.engine->Write(ino, 6 * 8192ULL, sync_data.data(), 4096, wf_sync),
+            0);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t2)
+                .count(),
+            500);
+  EXPECT_EQ(sum_ws().second, 7ULL);
+
+  // Subcase D: Truncate bypasses the 5s batch timer cleanly.
+  const auto t3 = std::chrono::steady_clock::now();
+  for (uint32_t i = 7; i < 9; ++i) {
+    auto data = Pattern(4096, static_cast<uint8_t>(0x50 + i));
+    ASSERT_EQ(h.engine->Write(ino, i * 8192ULL, data.data(), 4096, wf_async),
+              0);
+  }
+  const uint64_t trunc_len = 5 * 8192ULL;
+  ASSERT_EQ(h.engine->Truncate(ino, trunc_len), 0);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t3)
+                .count(),
+            500);
+  Attr attr{};
+  ASSERT_EQ(h.engine->Stat(ino, &attr), 0);
+  EXPECT_EQ(attr.length, trunc_len);
+
+  h.engine->InvalidateLocalCachesForTest(ino);
+  std::vector<uint8_t> check(4096, 0);
+  uint32_t rb = 0;
+  ASSERT_EQ(h.engine->Read(ino, 4 * 8192ULL, check.data(), 4096, &rb), 0);
+  EXPECT_EQ(rb, 4096U);
+  EXPECT_EQ(check, Pattern(4096, 0x44));
+  rb = 0;
+  ASSERT_EQ(h.engine->Read(ino, trunc_len, check.data(), 4096, &rb), 0);
+  EXPECT_EQ(rb, 0U);
 }
 
 }  // namespace

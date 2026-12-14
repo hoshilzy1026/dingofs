@@ -36,6 +36,7 @@
 
 #include "blockcache/core/reactor/coroutine.h"
 #include "blockcache/core/reactor/reactor.h"
+#include "blockcache/core/reactor/timer.h"
 #include "blockcache/core/runtime/smp.h"
 
 namespace dingofs {
@@ -119,6 +120,7 @@ struct PendingSlice {
   ChunkEngine::RawStatusCb raw_direct_cb{nullptr};
   void* raw_direct_ctx{nullptr};
   IoTrace* trace{nullptr};
+  uint64_t uploaded_at_ns{0};
   std::vector<uint32_t> uploaded_block_idxs;
   std::vector<std::function<void(int)>> sync_waiters;
 };
@@ -163,6 +165,8 @@ struct ChunkEngine::Impl {
     std::deque<PendingSlice> commit_q;
 
     bool writeslice_inflight{false};
+    bool batch_pending{false};
+    uint64_t batch_deadline_ns{0};
     InflightWriteBatch inflight_batch;
 
     bool fenced{false};
@@ -234,6 +238,12 @@ struct ChunkEngine::Impl {
     std::unordered_map<Ino, AppendSlot> appends;
     uint64_t read_ops{0};
     uint64_t write_ops{0};
+    uint64_t writeslice_rpcs{0};
+    uint64_t writeslice_slices{0};
+    blockcache::Timer batch_flush_timer;
+    bool batch_timer_armed{false};
+    uint64_t batch_timer_deadline_ns{0};
+    std::vector<ChunkKey> pending_batch_chunks;
     std::unordered_set<Ino> exclusive_inos;
     std::unordered_map<Ino, std::deque<std::function<void()>>> exclusive_waits;
 
@@ -513,7 +523,9 @@ struct ChunkEngine::Impl {
 
   void EnsureSliceIdAndUpload(ShardState& ss, ChunkState& cs, SeqNo target_seq);
   void StartUploadSlice(ShardState& ss, ChunkState& cs, PendingSlice& ps);
-  void PumpCommitQueue(ShardState& ss, ChunkState& cs);
+  void OnBatchFlushTimer(unsigned sid);
+  void PumpCommitQueue(ShardState& ss, ChunkState& cs,
+                       bool force_flush = false);
   void CompletePendingSliceBatch(ShardState& ss, ChunkState& cs, int rc,
                                  uint64_t new_ver, uint64_t new_len);
   void CheckFenceWaiters(ShardState& ss, ChunkState& cs);
@@ -683,6 +695,7 @@ void ChunkEngine::Impl::StartUploadSlice(ShardState& ss, ChunkState& cs,
 
   if (ps.len == 0) {
     ps.state = PendingSlice::State::kUploaded;
+    ps.uploaded_at_ns = SteadyNs();
     PumpCommitQueue(ss, cs);
     return;
   }
@@ -786,6 +799,7 @@ void ChunkEngine::Impl::StartUploadSlice(ShardState& ss, ChunkState& cs,
                 std::vector<uint8_t>().swap(it->data);
               }
               it->state = PendingSlice::State::kUploaded;
+              it->uploaded_at_ns = SteadyNs();
               auto sw = std::move(it->sync_waiters);
               it->sync_waiters.clear();
               for (auto& cb : sw) cb(0);
@@ -867,7 +881,54 @@ void ChunkEngine::Impl::StartUploadSlice(ShardState& ss, ChunkState& cs,
   }
 }
 
-void ChunkEngine::Impl::PumpCommitQueue(ShardState& ss, ChunkState& cs) {
+void ChunkEngine::Impl::OnBatchFlushTimer(unsigned sid) {
+  if (stopping.load(std::memory_order_acquire) || sid >= shards.size() ||
+      !shards[sid]) {
+    return;
+  }
+  ShardState& ss = *shards[sid];
+  ss.batch_timer_armed = false;
+  ss.batch_timer_deadline_ns = 0;
+  const uint64_t now_ns = SteadyNs();
+  std::vector<ChunkKey> keys;
+  keys.swap(ss.pending_batch_chunks);
+  uint64_t next_earliest_ns = UINT64_MAX;
+  for (const ChunkKey& ck : keys) {
+    auto cit = ss.chunks.find(ck);
+    if (cit == ss.chunks.end()) {
+      continue;
+    }
+    ChunkState& cs = cit->second;
+    if (!cs.batch_pending) {
+      continue;
+    }
+    if (cs.writeslice_inflight) {
+      cs.batch_pending = false;
+      cs.batch_deadline_ns = 0;
+      continue;
+    }
+    if (cs.batch_deadline_ns <= now_ns) {
+      cs.batch_pending = false;
+      cs.batch_deadline_ns = 0;
+      PumpCommitQueue(ss, cs, /*force_flush=*/true);
+    } else {
+      ss.pending_batch_chunks.push_back(ck);
+      if (cs.batch_deadline_ns < next_earliest_ns) {
+        next_earliest_ns = cs.batch_deadline_ns;
+      }
+    }
+  }
+  if (next_earliest_ns != UINT64_MAX && !ss.batch_timer_armed) {
+    ss.batch_timer_armed = true;
+    ss.batch_timer_deadline_ns = next_earliest_ns;
+    const uint64_t wait_ns =
+        (next_earliest_ns > now_ns) ? (next_earliest_ns - now_ns) : 1000ULL;
+    ss.batch_flush_timer.ArmAfterNs(std::max<uint64_t>(1000ULL, wait_ns));
+  }
+}
+
+void ChunkEngine::Impl::PumpCommitQueue(ShardState& ss, ChunkState& cs,
+                                          bool force_flush) {
   if (cs.writeslice_inflight) {
     return;
   }
@@ -904,13 +965,89 @@ void ChunkEngine::Impl::PumpCommitQueue(ShardState& ss, ChunkState& cs) {
   }
 
   if (cs.commit_q.empty()) {
+    cs.batch_pending = false;
+    cs.batch_deadline_ns = 0;
     CheckFenceWaiters(ss, cs);
     CheckFlushWaiters(ss, cs);
     return;
   }
 
+  const uint32_t max_batch =
+      std::max<uint32_t>(1U, cfg.writeslice_batch_max_slices);
+  uint32_t ready_count = 0;
+  uint64_t oldest_ready_ns = UINT64_MAX;
+  for (const auto& ps : cs.commit_q) {
+    if (ps.deferred) {
+      break;
+    }
+    if (ps.frozen) {
+      if (ready_count == 0) {
+        continue;
+      }
+      break;
+    }
+    if (ps.state != PendingSlice::State::kUploaded) {
+      break;
+    }
+    ++ready_count;
+    if (ps.uploaded_at_ns != 0 && ps.uploaded_at_ns < oldest_ready_ns) {
+      oldest_ready_ns = ps.uploaded_at_ns;
+    }
+    if (ready_count >= max_batch) {
+      break;
+    }
+  }
+
+  if (ready_count == 0) {
+    cs.batch_pending = false;
+    cs.batch_deadline_ns = 0;
+    CheckFenceWaiters(ss, cs);
+    CheckFlushWaiters(ss, cs);
+    return;
+  }
+
+  bool should_flush_now =
+      force_flush || cfg.writeslice_batch_delay_us == 0 ||
+      have_flush_or_fence || cs.fenced || ready_count >= max_batch ||
+      !cs.backpressure_wait_q.empty() ||
+      cs.commit_q.size() >=
+          std::max<size_t>(1, cfg.max_inflight_writes_per_chunk / 2);
+
+  if (!should_flush_now) {
+    const uint64_t now_ns = SteadyNs();
+    const uint64_t delay_ns =
+        uint64_t{cfg.writeslice_batch_delay_us} * 1000ULL;
+    const uint64_t base_ns =
+        (oldest_ready_ns != 0 && oldest_ready_ns != UINT64_MAX)
+            ? oldest_ready_ns
+            : now_ns;
+    const uint64_t deadline_ns = base_ns + delay_ns;
+    if (now_ns >= deadline_ns) {
+      should_flush_now = true;
+    } else {
+      cs.batch_deadline_ns = deadline_ns;
+      if (!cs.batch_pending) {
+        cs.batch_pending = true;
+        ss.pending_batch_chunks.push_back(ChunkKey{cs.ino, cs.idx});
+      }
+      if (!ss.batch_timer_armed || deadline_ns < ss.batch_timer_deadline_ns) {
+        ss.batch_flush_timer.Cancel();
+        ss.batch_timer_armed = true;
+        ss.batch_timer_deadline_ns = deadline_ns;
+        ss.batch_flush_timer.ArmAfterNs(
+            std::max<uint64_t>(1000ULL, deadline_ns - now_ns));
+      }
+      return;
+    }
+  }
+
+  cs.batch_pending = false;
+  cs.batch_deadline_ns = 0;
+
   std::vector<Slice> batch_slices;
   std::vector<SliceId> batch_ids;
+  batch_slices.reserve(ready_count);
+  batch_ids.reserve(ready_count);
   for (auto& ps : cs.commit_q) {
     if (ps.deferred) {
       break;
@@ -934,6 +1071,9 @@ void ChunkEngine::Impl::PumpCommitQueue(ShardState& ss, ChunkState& cs) {
         .len = ps.len,
         .is_zero = false,
     });
+    if (batch_slices.size() >= max_batch) {
+      break;
+    }
   }
 
   if (batch_slices.empty()) {
@@ -941,6 +1081,9 @@ void ChunkEngine::Impl::PumpCommitQueue(ShardState& ss, ChunkState& cs) {
     CheckFlushWaiters(ss, cs);
     return;
   }
+
+  ++ss.writeslice_rpcs;
+  ss.writeslice_slices += batch_slices.size();
 
   cs.writeslice_inflight = true;
   cs.inflight_batch = InflightWriteBatch{
@@ -2950,6 +3093,8 @@ int ChunkEngine::Init() {
     auto ss = std::make_unique<Impl::ShardState>();
     ss->shard_id = s;
     ss->InitPools(256);
+    ss->batch_flush_timer.SetCallback(
+        [this, s]() { impl_->OnBatchFlushTimer(s); });
     impl_->shards[s] = std::move(ss);
     return blockcache::MakeReadyFuture<>();
   });
@@ -2980,7 +3125,9 @@ void ChunkEngine::Stop() {
   }
   if (!impl_->shards.empty()) {
     blockcache::RunOnAllAndWait([this](unsigned s) -> blockcache::Future<> {
-      if (s < impl_->shards.size()) {
+      if (s < impl_->shards.size() && impl_->shards[s]) {
+        impl_->shards[s]->batch_flush_timer.Cancel();
+        impl_->shards[s]->batch_timer_armed = false;
         impl_->shards[s].reset();
       }
       return blockcache::MakeReadyFuture<>();
@@ -3596,9 +3743,13 @@ std::vector<ChunkEngine::ShardOpStats> ChunkEngine::GetAndResetShardStats(
     out[s].shard_id = s;
     out[s].read_ops = sh.read_ops;
     out[s].write_ops = sh.write_ops;
+    out[s].writeslice_rpcs = sh.writeslice_rpcs;
+    out[s].writeslice_slices = sh.writeslice_slices;
     if (reset) {
       sh.read_ops = 0;
       sh.write_ops = 0;
+      sh.writeslice_rpcs = 0;
+      sh.writeslice_slices = 0;
     }
     return blockcache::MakeReadyFuture<>();
   });
