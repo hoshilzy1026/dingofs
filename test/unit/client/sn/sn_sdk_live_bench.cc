@@ -61,8 +61,9 @@ DEFINE_uint32(obj_shards, 1024, "DAOS object shards");
 DEFINE_uint32(ec_cell_sz, 131072, "DAOS EC cell size");
 DEFINE_uint32(full_stripe_bytes, 262144, "DAOS full stripe threshold");
 DEFINE_uint32(latency_iters, 2000, "1-core QD=1 latency iterations");
+DEFINE_uint32(cq_spin_us, 200, "SDK CQ busy-spin window in microseconds");
 DEFINE_bool(trace_latency, false,
-            "Enable 5-stage latency breakdown capture in latency mode");
+            "Enable 5-stage latency breakdown capture in latency and bench modes");
 DEFINE_uint32(num_clients, 8, "Multi-process SDK client workers for bench");
 DEFINE_uint32(ops_per_client, 8000, "4K ops per worker process");
 DEFINE_uint32(bw_ops_per_client, 512, "1M ops per worker process");
@@ -197,8 +198,9 @@ int RunBenchWorker() {
   cfg.expand_segment_bytes = 4ULL * 1024 * 1024;
   cfg.prefer_hugepages = true;
   cfg.hugepage_reserve_pages = 8;
-  cfg.cq_spin_us = 50;
+  cfg.cq_spin_us = FLAGS_cq_spin_us;
   cfg.rpc_timeout_ms = 20000;
+  cfg.trace_latency = FLAGS_trace_latency;
 
   SnSdkClient sdk(cfg);
   if (sdk.Connect() != 0) return 2;
@@ -473,7 +475,7 @@ bool RunLiveLatency(const std::string& uds_path) {
   cfg.initial_segment_bytes = 4ULL * 1024 * 1024;
   cfg.prefer_hugepages = true;
   cfg.hugepage_reserve_pages = 8;
-  cfg.cq_spin_us = 50;
+  cfg.cq_spin_us = FLAGS_cq_spin_us;
   cfg.rpc_timeout_ms = 10000;
   cfg.trace_latency = FLAGS_trace_latency;
 
@@ -614,41 +616,45 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
       }
     }
 
-    Attr a1{};
-    if (setup_sdk.Create(kRootIno,
-                         FLAGS_file_prefix + "bench1m_" + std::to_string(i),
-                         0644, O_RDWR, &fd, &a1) != 0) {
-      if (seed_shm.Valid()) setup_sdk.FreeShm(seed_shm);
-      return false;
-    }
-    inos_1m[i] = a1.ino;
-    if (engine != nullptr) {
-      setup_sdk.CloseFd(fd);
-      for (uint32_t m = 0; m < 16; ++m) {
-        ChunkEngine::WriteFlags wf;
-        wf.o_direct = true;
-        if (engine->Write(a1.ino, m * 1048576ULL, seed.data(), 1048576, wf) !=
-            0) {
-          return false;
-        }
+    if (FLAGS_bw_ops_per_client > 0) {
+      Attr a1{};
+      if (setup_sdk.Create(kRootIno,
+                           FLAGS_file_prefix + "bench1m_" + std::to_string(i),
+                           0644, O_RDWR, &fd, &a1) != 0) {
+        if (seed_shm.Valid()) setup_sdk.FreeShm(seed_shm);
+        return false;
       }
-      if (engine->Fsync(a1.ino) != 0) return false;
-    } else {
-      for (uint32_t m = 0; m < 16; ++m) {
-        if (setup_sdk.PwriteShm(fd, m * 1048576ULL, seed_shm, 1048576, true) !=
-            0) {
+      inos_1m[i] = a1.ino;
+      if (engine != nullptr) {
+        setup_sdk.CloseFd(fd);
+        for (uint32_t m = 0; m < 16; ++m) {
+          ChunkEngine::WriteFlags wf;
+          wf.o_direct = true;
+          if (engine->Write(a1.ino, m * 1048576ULL, seed.data(), 1048576, wf) !=
+              0) {
+            return false;
+          }
+        }
+        if (engine->Fsync(a1.ino) != 0) return false;
+      } else {
+        for (uint32_t m = 0; m < 16; ++m) {
+          if (setup_sdk.PwriteShm(fd, m * 1048576ULL, seed_shm, 1048576, true) !=
+              0) {
+            setup_sdk.FreeShm(seed_shm);
+            return false;
+          }
+        }
+        if (setup_sdk.Fsync(fd) != 0 || setup_sdk.CloseFd(fd) != 0) {
           setup_sdk.FreeShm(seed_shm);
           return false;
         }
       }
-      if (setup_sdk.Fsync(fd) != 0 || setup_sdk.CloseFd(fd) != 0) {
-        setup_sdk.FreeShm(seed_shm);
-        return false;
-      }
     }
   }
   if (seed_shm.Valid()) setup_sdk.FreeShm(seed_shm);
-  setup_sdk.Close();
+  if (!FLAGS_trace_latency) {
+    setup_sdk.Close();
+  }
 
   auto run_op = [&](const std::string& op, uint32_t io_sz,
                     const std::vector<Ino>& target_list, uint32_t ops_per,
@@ -683,6 +689,9 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
       std::string rfd_arg = "--ready_fd=" + std::to_string(rpipe[1]);
       std::string gfd_arg = "--go_fd=" + std::to_string(gpipe[0]);
       std::string pfd_arg = "--report_fd=" + std::to_string(ppipe[1]);
+      std::string cqs_arg = "--cq_spin_us=" + std::to_string(FLAGS_cq_spin_us);
+      std::string tr_arg = std::string("--trace_latency=") +
+                           (FLAGS_trace_latency ? "true" : "false");
 
       pid_t pid = ::fork();
       if (pid < 0) return false;
@@ -702,6 +711,8 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
             const_cast<char*>(rfd_arg.c_str()),
             const_cast<char*>(gfd_arg.c_str()),
             const_cast<char*>(pfd_arg.c_str()),
+            const_cast<char*>(cqs_arg.c_str()),
+            const_cast<char*>(tr_arg.c_str()),
             nullptr,
         };
         ::execv(exe_path.c_str(), argv);
@@ -719,6 +730,9 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
       ::close(p.ready_r);
     }
 
+    if (FLAGS_trace_latency) {
+      setup_sdk.ResetLatencyTrace();
+    }
     const uint64_t t0 = NowNs();
     for (const auto& p : procs) {
       char g = '1';
@@ -753,17 +767,27 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
         static_cast<unsigned long long>(sum_ok),
         static_cast<unsigned long long>(sum_err), iops, gibs, max_p50,
         max_p99);
+    if (FLAGS_trace_latency) {
+      std::string lbl = "BENCH_" + op;
+      setup_sdk.DumpLatencyTrace(lbl.c_str());
+    }
     return sum_err == 0;
   };
 
-  return run_op("R4K", 4096, inos_4k, FLAGS_ops_per_client,
-                FLAGS_client_qd_4k) &&
-         run_op("W4K", 4096, inos_4k, FLAGS_ops_per_client,
-                FLAGS_client_qd_4k) &&
-         run_op("R1M", 1048576, inos_1m, FLAGS_bw_ops_per_client,
+  bool ok = run_op("R4K", 4096, inos_4k, FLAGS_ops_per_client,
+                   FLAGS_client_qd_4k) &&
+            run_op("W4K", 4096, inos_4k, FLAGS_ops_per_client,
+                   FLAGS_client_qd_4k);
+  if (ok && FLAGS_bw_ops_per_client > 0) {
+    ok = run_op("R1M", 1048576, inos_1m, FLAGS_bw_ops_per_client,
                 FLAGS_client_qd_1m) &&
          run_op("W1M", 1048576, inos_1m, FLAGS_bw_ops_per_client,
                 FLAGS_client_qd_1m);
+  }
+  if (FLAGS_trace_latency) {
+    setup_sdk.Close();
+  }
+  return ok;
 }
 
 }  // namespace

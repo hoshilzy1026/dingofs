@@ -52,7 +52,7 @@ class SnDaemon {
     std::string uds_path;
     std::string lock_path;
     std::string client_id{"sn-daemon"};
-    uint32_t busy_spin_us{50};
+    uint32_t busy_spin_us{200};
     bool trace_latency{false};
     InodeMutateHook on_inode_mutated;
     AsyncInodeMutateHook on_inode_mutated_async;

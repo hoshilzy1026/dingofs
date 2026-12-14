@@ -58,7 +58,7 @@ class SnSdkClient {
     size_t expand_segment_bytes{kDefaultSegmentBytes};
     bool prefer_hugepages{true};
     uint64_t hugepage_reserve_pages{kDefaultHugePageReserve};
-    uint32_t cq_spin_us{50};
+    uint32_t cq_spin_us{200};
     uint32_t rpc_timeout_ms{10000};
     bool trace_latency{false};
   };

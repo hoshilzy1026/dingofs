@@ -518,6 +518,7 @@ struct SnDaemon::Impl {
   std::atomic<uint32_t> test_after_pop_delay_us{0};
 
   mutable std::mutex sess_mu;
+  std::atomic<uint64_t> sessions_epoch{1};
   std::unordered_map<uint64_t, std::shared_ptr<Session>> sessions;
   std::unordered_map<uint64_t, std::unique_ptr<EpollTag>> conn_tags;
   std::unordered_map<uint64_t, std::unique_ptr<EpollTag>> sq_tags;
@@ -583,6 +584,7 @@ struct SnDaemon::Impl {
       sessions.erase(s->id);
       conn_tags.erase(s->id);
       sq_tags.erase(s->id);
+      sessions_epoch.fetch_add(1, std::memory_order_release);
     }
 
     std::lock_guard<std::mutex> tlock(teardown_mu);
@@ -684,6 +686,7 @@ struct SnDaemon::Impl {
       sessions.emplace(s->id, s);
       conn_tags.emplace(s->id, std::move(ctag));
       sq_tags.emplace(s->id, std::move(stag));
+      sessions_epoch.fetch_add(1, std::memory_order_release);
     }
   }
 
@@ -1979,11 +1982,13 @@ struct SnDaemon::Impl {
   void DispatchLoop() {
     ::pthread_setname_np(::pthread_self(), "sn_dispatch");
     uint64_t active_until_ns = 0;
+    uint64_t cached_epoch = 0;
+    uint32_t epoll_poll_ticks = 0;
     std::vector<std::shared_ptr<Session>> snap;
     struct epoll_event events[64];
 
     while (!stopping.load(std::memory_order_acquire)) {
-      {
+      if (sessions_epoch.load(std::memory_order_acquire) != cached_epoch) {
         std::lock_guard<std::mutex> lock(sess_mu);
         snap.clear();
         snap.reserve(sessions.size());
@@ -1992,6 +1997,7 @@ struct SnDaemon::Impl {
             snap.push_back(s);
           }
         }
+        cached_epoch = sessions_epoch.load(std::memory_order_relaxed);
       }
 
       bool any_work = false;
@@ -2009,18 +2015,22 @@ struct SnDaemon::Impl {
       }
       if (any_work) {
         active_until_ns = SteadyNs() + uint64_t{cfg.busy_spin_us} * 1000ULL;
-        const int ne = ::epoll_wait(epoll_fd, events, 64, 0);
-        for (int i = 0; i < ne; ++i) {
-          HandleEpollEvent(events[i]);
+        if ((++epoll_poll_ticks & 63U) == 0U) {
+          const int ne = ::epoll_wait(epoll_fd, events, 64, 0);
+          for (int i = 0; i < ne; ++i) {
+            HandleEpollEvent(events[i]);
+          }
         }
         continue;
       }
 
       if (SteadyNs() < active_until_ns) {
         blockcache::CpuRelax();
-        const int ne = ::epoll_wait(epoll_fd, events, 64, 0);
-        for (int i = 0; i < ne; ++i) {
-          HandleEpollEvent(events[i]);
+        if ((++epoll_poll_ticks & 63U) == 0U) {
+          const int ne = ::epoll_wait(epoll_fd, events, 64, 0);
+          for (int i = 0; i < ne; ++i) {
+            HandleEpollEvent(events[i]);
+          }
         }
         continue;
       }
