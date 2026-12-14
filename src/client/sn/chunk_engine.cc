@@ -302,8 +302,97 @@ struct ChunkEngine::Impl {
     }
   };
 
+  static constexpr size_t kRawWorkPoolCap = 4096;
+  static constexpr uint32_t kNullPoolIdx = 0xFFFFFFFFU;
+
+  struct RawIoWork : public IoCtx {
+    enum class Kind : uint8_t { kRead = 0, kWrite = 1 };
+    ChunkEngine::Impl* impl{nullptr};
+    Kind kind{Kind::kRead};
+    bool from_pool{false};
+    ChunkEngine::WriteFlags wflags{};
+    ChunkEngine::RawReadCb read_cb{nullptr};
+    ChunkEngine::RawStatusCb write_cb{nullptr};
+    IoTrace* trace{nullptr};
+    uint32_t next_idx{kNullPoolIdx};
+  };
+
   Impl(Config c, SnRuntime* rt, IAsyncMeta* m)
-      : cfg(std::move(c)), runtime(rt), meta(m) {}
+      : cfg(std::move(c)), runtime(rt), meta(m), raw_work_slots(kRawWorkPoolCap) {
+    for (size_t i = 0; i < kRawWorkPoolCap; ++i) {
+      raw_work_slots[i].from_pool = true;
+      raw_work_slots[i].next_idx =
+          (i + 1 < kRawWorkPoolCap) ? static_cast<uint32_t>(i + 1)
+                                    : kNullPoolIdx;
+    }
+    raw_work_free_head.store(0ULL, std::memory_order_release);
+  }
+
+  RawIoWork* AcquireRawWork() {
+    uint64_t head = raw_work_free_head.load(std::memory_order_acquire);
+    for (;;) {
+      const uint32_t idx = static_cast<uint32_t>(head & 0xFFFFFFFFULL);
+      if (idx == kNullPoolIdx) {
+        auto* w = new RawIoWork();
+        w->from_pool = false;
+        return w;
+      }
+      const uint32_t next = raw_work_slots[idx].next_idx;
+      const uint64_t tag = (head >> 32) + 1ULL;
+      const uint64_t desired = (tag << 32) | static_cast<uint64_t>(next);
+      if (raw_work_free_head.compare_exchange_weak(
+              head, desired, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        return &raw_work_slots[idx];
+      }
+    }
+  }
+
+  void ReleaseRawWork(RawIoWork* w) noexcept {
+    if (!w->from_pool) {
+      delete w;
+      return;
+    }
+    const uint32_t idx = static_cast<uint32_t>(w - raw_work_slots.data());
+    uint64_t head = raw_work_free_head.load(std::memory_order_acquire);
+    for (;;) {
+      w->next_idx = static_cast<uint32_t>(head & 0xFFFFFFFFULL);
+      const uint64_t tag = (head >> 32) + 1ULL;
+      const uint64_t desired = (tag << 32) | static_cast<uint64_t>(idx);
+      if (raw_work_free_head.compare_exchange_weak(
+              head, desired, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        return;
+      }
+    }
+  }
+
+  static void RunRawIoWork(blockcache::InboxWork* base) {
+    auto* w = static_cast<RawIoWork*>(static_cast<IoCtx*>(base));
+    Impl* impl = w->impl;
+    const auto kind = w->kind;
+    const unsigned shard_id = w->owner_shard;
+    const Ino ino = w->ino;
+    const ChunkIdx chunk_idx = w->chunk_idx;
+    const uint32_t chunk_off = static_cast<uint32_t>(w->offset);
+    const uint32_t len = w->len;
+    void* buf = w->buf;
+    const ChunkEngine::WriteFlags wflags = w->wflags;
+    const ChunkEngine::RawReadCb read_cb = w->read_cb;
+    const ChunkEngine::RawStatusCb write_cb = w->write_cb;
+    void* user_ctx = w->user_ctx;
+    IoTrace* trace = w->trace;
+    impl->ReleaseRawWork(w);
+    if (kind == RawIoWork::Kind::kRead) {
+      impl->ExecuteReadOnShardRaw(shard_id, ino, chunk_idx, chunk_off, len,
+                                  static_cast<uint8_t*>(buf), read_cb,
+                                  user_ctx, trace);
+    } else {
+      impl->ExecuteWriteOnShard(shard_id, ino, chunk_idx, chunk_off,
+                                static_cast<const uint8_t*>(buf), len, wflags,
+                                StatusCb{}, write_cb, user_ctx, trace);
+    }
+  }
 
   uint64_t NowMs() const {
     return SteadyMs() + sim_clock_offset_ms.load(std::memory_order_acquire);
@@ -469,6 +558,8 @@ struct ChunkEngine::Impl {
   IAsyncMeta* meta;
   InodePubTable pubs;
   std::vector<std::unique_ptr<ShardState>> shards;
+  std::vector<RawIoWork> raw_work_slots;
+  std::atomic<uint64_t> raw_work_free_head{0};
   std::atomic<bool> stopping{false};
   std::atomic<bool> self_fenced{false};
   std::atomic<uint64_t> sim_clock_offset_ms{0};
@@ -3221,6 +3312,31 @@ void ChunkEngine::WriteAsyncRaw(Ino ino, uint64_t off, const void* data,
                                  StatusCb{}, cb, ctx, trace);
       return;
     }
+    if (impl_->stopping.load(std::memory_order_acquire)) {
+      cb(ctx, -ESHUTDOWN);
+      return;
+    }
+    auto* w = impl_->AcquireRawWork();
+    w->next = nullptr;
+    w->run = &Impl::RunRawIoWork;
+    w->impl = impl_.get();
+    w->kind = Impl::RawIoWork::Kind::kWrite;
+    w->owner_shard = static_cast<uint16_t>(shard);
+    w->ino = ino;
+    w->chunk_idx = first_c;
+    w->offset = c_off;
+    w->len = len;
+    w->buf = const_cast<void*>(data);
+    w->wflags = flags;
+    w->read_cb = nullptr;
+    w->write_cb = cb;
+    w->user_ctx = ctx;
+    w->trace = trace;
+    if (!impl_->runtime->PostWork(shard, w)) {
+      impl_->ReleaseRawWork(w);
+      cb(ctx, -ESHUTDOWN);
+    }
+    return;
   }
   WriteAsync(ino, off, data, len, flags,
              [cb, ctx](int rc) { cb(ctx, rc); }, trace);
@@ -3244,6 +3360,30 @@ void ChunkEngine::ReadAsyncRaw(Ino ino, uint64_t off, void* buf, uint32_t len,
                                    static_cast<uint8_t*>(buf), cb, ctx, trace);
       return;
     }
+    if (impl_->stopping.load(std::memory_order_acquire)) {
+      cb(ctx, -ESHUTDOWN, 0);
+      return;
+    }
+    auto* w = impl_->AcquireRawWork();
+    w->next = nullptr;
+    w->run = &Impl::RunRawIoWork;
+    w->impl = impl_.get();
+    w->kind = Impl::RawIoWork::Kind::kRead;
+    w->owner_shard = static_cast<uint16_t>(shard);
+    w->ino = ino;
+    w->chunk_idx = req_first_c;
+    w->offset = c_off;
+    w->len = len;
+    w->buf = buf;
+    w->read_cb = cb;
+    w->write_cb = nullptr;
+    w->user_ctx = ctx;
+    w->trace = trace;
+    if (!impl_->runtime->PostWork(shard, w)) {
+      impl_->ReleaseRawWork(w);
+      cb(ctx, -ESHUTDOWN, 0);
+    }
+    return;
   }
   ReadAsync(ino, off, buf, len,
             [cb, ctx](int rc, uint32_t bytes) { cb(ctx, rc, bytes); },
