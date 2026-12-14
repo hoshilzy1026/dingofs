@@ -91,6 +91,8 @@ DEFINE_bool(keep_cache, true, "Enable FUSE keep_cache on non-direct handles");
 DEFINE_bool(direct_io, false, "Force FUSE direct_io on all opens");
 DEFINE_uint32(busy_spin_us, 200,
               "Microsecond busy-spin window in SnDaemon dispatch loop before epoll sleep");
+DEFINE_int32(dispatch_cpu, -1,
+             "CPU core to pin sn_dispatch thread (-1 for unpinned)");
 DEFINE_bool(trace_latency, false,
             "Enable 5-stage QD=1 SDK latency breakdown tracing");
 DEFINE_uint32(notify_timeout_ms, 50, "SDK CQE wait cap for FUSE inval notify");
@@ -490,6 +492,7 @@ int main(int argc, char** argv) {
   dcfg.lock_path.clear();  // DaemonLock already held by main()
   dcfg.client_id = effective_client_id;
   dcfg.busy_spin_us = FLAGS_busy_spin_us;
+  dcfg.dispatch_cpu = FLAGS_dispatch_cpu;
   dcfg.trace_latency = FLAGS_trace_latency;
 
   if (!FLAGS_mountpoint.empty()) {

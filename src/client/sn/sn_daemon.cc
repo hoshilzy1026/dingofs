@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <glog/logging.h>
 #include <pthread.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -65,6 +66,11 @@ class LatencyCollector {
   };
 
   void Record(const IoTrace& t) {
+    auto& seen_cnt = t.is_write ? write_seen_ : read_seen_;
+    const uint64_t idx = seen_cnt.fetch_add(1, std::memory_order_relaxed);
+    if (idx >= 4096 && (idx & 63ULL) != 0ULL) {
+      return;
+    }
     auto diff = [](uint64_t a, uint64_t b) -> uint64_t {
       return (a > 0 && b >= a) ? (b - a) : 0;
     };
@@ -82,6 +88,8 @@ class LatencyCollector {
   }
 
   void Reset() {
+    read_seen_.store(0, std::memory_order_relaxed);
+    write_seen_.store(0, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lk(mu_);
     reads_.clear();
     writes_.clear();
@@ -144,6 +152,8 @@ class LatencyCollector {
     DumpStage("daemon_total", tot);
   }
 
+  std::atomic<uint64_t> read_seen_{0};
+  std::atomic<uint64_t> write_seen_{0};
   std::mutex mu_;
   std::vector<Sample> reads_;
   std::vector<Sample> writes_;
@@ -804,8 +814,41 @@ struct SnDaemon::Impl {
       case ShmOp::kPing: {
         if (sqe.aux32_a == 1) {
           trace_collector.DumpAndReset("PING_DUMP");
+          auto st = engine->GetAndResetShardStats(true);
+          uint64_t tot_r = 0, tot_w = 0;
+          uint64_t min_ops = UINT64_MAX, max_ops = 0;
+          std::string per;
+          for (size_t i = 0; i < st.size(); ++i) {
+            const uint64_t tot = st[i].read_ops + st[i].write_ops;
+            tot_r += st[i].read_ops;
+            tot_w += st[i].write_ops;
+            if (tot < min_ops) min_ops = tot;
+            if (tot > max_ops) max_ops = tot;
+            if (i > 0) per += ",";
+            per += std::to_string(st[i].read_ops) + "/" +
+                   std::to_string(st[i].write_ops);
+          }
+          if (min_ops == UINT64_MAX) min_ops = 0;
+          const double ratio = (min_ops > 0)
+                                   ? static_cast<double>(max_ops) /
+                                         static_cast<double>(min_ops)
+                                   : 0.0;
+          std::fprintf(stderr,
+                       "SHARD_DIST read_total=%llu write_total=%llu "
+                       "min=%llu max=%llu max_min_ratio=%.2f per_shard=[%s]\n",
+                       static_cast<unsigned long long>(tot_r),
+                       static_cast<unsigned long long>(tot_w),
+                       static_cast<unsigned long long>(min_ops),
+                       static_cast<unsigned long long>(max_ops), ratio,
+                       per.c_str());
+          std::fflush(stderr);
+          LOG(WARNING) << "SHARD_DIST read_total=" << tot_r
+                       << " write_total=" << tot_w << " min=" << min_ops
+                       << " max=" << max_ops << " max_min_ratio=" << ratio
+                       << " per_shard=[" << per << "]";
         } else if (sqe.aux32_a == 2) {
           trace_collector.Reset();
+          (void)engine->GetAndResetShardStats(true);
         }
         CompleteSimple(s, sqe.req_id, 0);
         return;
@@ -1981,6 +2024,12 @@ struct SnDaemon::Impl {
 
   void DispatchLoop() {
     ::pthread_setname_np(::pthread_self(), "sn_dispatch");
+    if (cfg.dispatch_cpu >= 0) {
+      cpu_set_t cs;
+      CPU_ZERO(&cs);
+      CPU_SET(cfg.dispatch_cpu, &cs);
+      (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cs), &cs);
+    }
     uint64_t active_until_ns = 0;
     uint64_t cached_epoch = 0;
     uint32_t epoll_poll_ticks = 0;

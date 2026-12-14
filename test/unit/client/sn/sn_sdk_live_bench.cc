@@ -69,6 +69,12 @@ DEFINE_uint32(ops_per_client, 8000, "4K ops per worker process");
 DEFINE_uint32(bw_ops_per_client, 512, "1M ops per worker process");
 DEFINE_uint32(client_qd_4k, 4, "QD per client process for 4K");
 DEFINE_uint32(client_qd_1m, 4, "QD per client process for 1M");
+DEFINE_uint32(bench_secs, 0,
+              "If >0, run each bench op for this many seconds");
+DEFINE_uint32(bench_repeats, 1, "Number of repeats per bench op");
+DEFINE_uint32(files_per_worker, 32, "4K/1M files per worker process");
+DEFINE_uint32(prefill_blocks_4k, 16, "4K blocks prefilled per 4K file");
+DEFINE_string(only_op, "", "Optional single op in bench mode: R4K | W4K");
 
 // Worker IPC flags
 DEFINE_string(uds, "", "Daemon UDS socket path");
@@ -241,10 +247,13 @@ int RunBenchWorker() {
                 io_sz);
   }
 
-  // Warm up 16 ops per worker before barrier.
-  for (uint32_t w = 0; w < 16; ++w) {
+  const uint32_t prefill_blks =
+      std::max<uint32_t>(1, FLAGS_prefill_blocks_4k);
+  const uint32_t warm_ops =
+      std::max<uint32_t>(16, static_cast<uint32_t>(fds.size()));
+  for (uint32_t w = 0; w < warm_ops; ++w) {
     const uint32_t wfd = fds[w % fds.size()];
-    const uint64_t off = (w % 16) * static_cast<uint64_t>(io_sz);
+    const uint64_t off = (w % prefill_blks) * static_cast<uint64_t>(io_sz);
     if (is_write) {
       sdk.PwriteShm(wfd, off, bufs[0], io_sz, /*o_direct=*/true);
     } else {
@@ -254,7 +263,7 @@ int RunBenchWorker() {
   }
 
   if (FLAGS_ready_fd >= 0) {
-    char r = '1';
+    char r = 49;
     ssize_t wr = ::write(FLAGS_ready_fd, &r, 1);
     (void)wr;
     ::close(FLAGS_ready_fd);
@@ -271,20 +280,37 @@ int RunBenchWorker() {
   std::atomic<uint64_t> err_cnt{0};
   std::mutex lmu;
   std::vector<uint64_t> lats_ns;
-  lats_ns.reserve(FLAGS_bench_ops);
+  if (FLAGS_bench_secs == 0) {
+    lats_ns.reserve(FLAGS_bench_ops);
+  }
 
   const uint64_t t0 = NowNs();
+  const uint64_t end_ns =
+      FLAGS_bench_secs > 0
+          ? (t0 + uint64_t{FLAGS_bench_secs} * 1000000000ULL)
+          : 0;
   std::vector<std::thread> threads;
   threads.reserve(qd);
   for (uint32_t q = 0; q < qd; ++q) {
     threads.emplace_back([&, q]() {
       std::vector<uint64_t> local_lats;
-      local_lats.reserve(FLAGS_bench_ops / qd + 8);
+      local_lats.reserve(FLAGS_bench_secs > 0 ? 16384
+                                              : (FLAGS_bench_ops / qd + 8));
+      uint64_t t_ok = 0, t_err = 0;
+      uint64_t step = q * 17ULL;
       for (;;) {
-        const uint32_t idx = next_op.fetch_add(1, std::memory_order_relaxed);
-        if (idx >= FLAGS_bench_ops) break;
+        uint64_t idx = 0;
+        if (FLAGS_bench_secs > 0) {
+          if (NowNs() >= end_ns) break;
+          idx = step++;
+        } else {
+          const uint32_t cur = next_op.fetch_add(1, std::memory_order_relaxed);
+          if (cur >= FLAGS_bench_ops) break;
+          idx = cur;
+        }
         const uint32_t wfd = fds[idx % fds.size()];
-        const uint64_t off = (idx % 16) * static_cast<uint64_t>(io_sz);
+        const uint64_t off =
+            (idx % prefill_blks) * static_cast<uint64_t>(io_sz);
         const uint64_t s0 = NowNs();
         int rc = 0;
         if (is_write) {
@@ -296,12 +322,17 @@ int RunBenchWorker() {
         }
         const uint64_t dt = NowNs() - s0;
         if (rc == 0) {
-          ok_cnt.fetch_add(1, std::memory_order_relaxed);
-          local_lats.push_back(dt);
+          ++t_ok;
+          if (FLAGS_bench_secs == 0 ||
+              ((t_ok & 7ULL) == 0ULL && local_lats.size() < 200000)) {
+            local_lats.push_back(dt);
+          }
         } else {
-          err_cnt.fetch_add(1, std::memory_order_relaxed);
+          ++t_err;
         }
       }
+      ok_cnt.fetch_add(t_ok, std::memory_order_relaxed);
+      err_cnt.fetch_add(t_err, std::memory_order_relaxed);
       std::lock_guard<std::mutex> lk(lmu);
       lats_ns.insert(lats_ns.end(), local_lats.begin(), local_lats.end());
     });
@@ -574,7 +605,10 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
   SnSdkClient setup_sdk(cfg);
   if (setup_sdk.Connect() != 0) return false;
 
-  constexpr uint32_t kFilesPerWorker = 4;
+  const uint32_t kFilesPerWorker =
+      std::max<uint32_t>(1, FLAGS_files_per_worker);
+  const uint32_t prefill_blks =
+      std::max<uint32_t>(1, FLAGS_prefill_blocks_4k);
   std::vector<Ino> inos_4k(nclients * kFilesPerWorker, 0);
   std::vector<Ino> inos_1m(nclients * kFilesPerWorker, 0);
   std::vector<uint8_t> seed(1048576, 0x77);
@@ -595,7 +629,7 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
     inos_4k[i] = a4.ino;
     if (engine != nullptr) {
       setup_sdk.CloseFd(fd);
-      for (uint32_t k = 0; k < 16; ++k) {
+      for (uint32_t k = 0; k < prefill_blks; ++k) {
         ChunkEngine::WriteFlags wf;
         wf.o_direct = true;
         if (engine->Write(a4.ino, k * 4096ULL, seed.data(), 4096, wf) != 0) {
@@ -604,7 +638,7 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
       }
       if (engine->Fsync(a4.ino) != 0) return false;
     } else {
-      for (uint32_t k = 0; k < 16; ++k) {
+      for (uint32_t k = 0; k < prefill_blks; ++k) {
         if (setup_sdk.PwriteShm(fd, k * 4096ULL, seed_shm, 4096, true) != 0) {
           setup_sdk.FreeShm(seed_shm);
           return false;
@@ -652,13 +686,11 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
     }
   }
   if (seed_shm.Valid()) setup_sdk.FreeShm(seed_shm);
-  if (!FLAGS_trace_latency) {
-    setup_sdk.Close();
-  }
 
   auto run_op = [&](const std::string& op, uint32_t io_sz,
                     const std::vector<Ino>& target_list, uint32_t ops_per,
-                    uint32_t qd_per) {
+                    uint32_t qd_per, double* out_iops = nullptr,
+                    double* out_p50 = nullptr, double* out_p99 = nullptr) {
     struct WProc {
       pid_t pid;
       int ready_r;
@@ -690,6 +722,8 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
       std::string gfd_arg = "--go_fd=" + std::to_string(gpipe[0]);
       std::string pfd_arg = "--report_fd=" + std::to_string(ppipe[1]);
       std::string cqs_arg = "--cq_spin_us=" + std::to_string(FLAGS_cq_spin_us);
+      std::string secs_arg = "--bench_secs=" + std::to_string(FLAGS_bench_secs);
+      std::string pf_arg = "--prefill_blocks_4k=" + std::to_string(prefill_blks);
       std::string tr_arg = std::string("--trace_latency=") +
                            (FLAGS_trace_latency ? "true" : "false");
 
@@ -712,6 +746,8 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
             const_cast<char*>(gfd_arg.c_str()),
             const_cast<char*>(pfd_arg.c_str()),
             const_cast<char*>(cqs_arg.c_str()),
+            const_cast<char*>(secs_arg.c_str()),
+            const_cast<char*>(pf_arg.c_str()),
             const_cast<char*>(tr_arg.c_str()),
             nullptr,
         };
@@ -730,9 +766,7 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
       ::close(p.ready_r);
     }
 
-    if (FLAGS_trace_latency) {
-      setup_sdk.ResetLatencyTrace();
-    }
+    setup_sdk.ResetLatencyTrace();
     const uint64_t t0 = NowNs();
     for (const auto& p : procs) {
       char g = '1';
@@ -761,32 +795,65 @@ bool RunLiveBench(const std::string& exe_path, const std::string& uds_path,
     const double gibs =
         (static_cast<double>(sum_ok) * io_sz) / secs / (1024.0 * 1024.0 * 1024.0);
     std::printf(
-        "SDK_BENCH %s cores=%u procs=%u qd_total=%u ok=%llu err=%llu "
+        "SDK_BENCH %s cores=%u procs=%u qd_total=%u files=%u ok=%llu err=%llu "
         "iops=%.0f bw_GiB_s=%.3f max_p50_us=%.1f max_p99_us=%.1f\n",
         op.c_str(), FLAGS_cores, nclients, nclients * qd_per,
+        nclients * kFilesPerWorker,
         static_cast<unsigned long long>(sum_ok),
         static_cast<unsigned long long>(sum_err), iops, gibs, max_p50,
         max_p99);
-    if (FLAGS_trace_latency) {
-      std::string lbl = "BENCH_" + op;
-      setup_sdk.DumpLatencyTrace(lbl.c_str());
-    }
+    std::string lbl = "BENCH_" + op;
+    setup_sdk.DumpLatencyTrace(lbl.c_str());
+    if (out_iops) *out_iops = iops;
+    if (out_p50) *out_p50 = max_p50;
+    if (out_p99) *out_p99 = max_p99;
     return sum_err == 0;
   };
 
-  bool ok = run_op("R4K", 4096, inos_4k, FLAGS_ops_per_client,
-                   FLAGS_client_qd_4k) &&
-            run_op("W4K", 4096, inos_4k, FLAGS_ops_per_client,
-                   FLAGS_client_qd_4k);
+  auto run_repeated = [&](const std::string& op, uint32_t io_sz,
+                          const std::vector<Ino>& target_list,
+                          uint32_t ops_per, uint32_t qd_per) -> bool {
+    const uint32_t reps = std::max<uint32_t>(1, FLAGS_bench_repeats);
+    std::vector<double> viops, vp50, vp99;
+    for (uint32_t r = 0; r < reps; ++r) {
+      double iops = 0, p50 = 0, p99 = 0;
+      if (!run_op(op, io_sz, target_list, ops_per, qd_per, &iops, &p50, &p99)) {
+        return false;
+      }
+      viops.push_back(iops);
+      vp50.push_back(p50);
+      vp99.push_back(p99);
+    }
+    if (reps > 1) {
+      std::sort(viops.begin(), viops.end());
+      std::sort(vp50.begin(), vp50.end());
+      std::sort(vp99.begin(), vp99.end());
+      const size_t mid = reps / 2;
+      std::printf(
+          "SDK_BENCH_MEDIAN %s cores=%u procs=%u qd_total=%u files=%u reps=%u "
+          "med_iops=%.0f med_p50_us=%.1f med_p99_us=%.1f\n",
+          op.c_str(), FLAGS_cores, nclients, nclients * qd_per,
+          nclients * kFilesPerWorker, reps, viops[mid], vp50[mid], vp99[mid]);
+    }
+    return true;
+  };
+
+  bool ok = true;
+  if (FLAGS_only_op.empty() || FLAGS_only_op == "R4K") {
+    ok = ok && run_repeated("R4K", 4096, inos_4k, FLAGS_ops_per_client,
+                            FLAGS_client_qd_4k);
+  }
+  if (ok && (FLAGS_only_op.empty() || FLAGS_only_op == "W4K")) {
+    ok = ok && run_repeated("W4K", 4096, inos_4k, FLAGS_ops_per_client,
+                            FLAGS_client_qd_4k);
+  }
   if (ok && FLAGS_bw_ops_per_client > 0) {
     ok = run_op("R1M", 1048576, inos_1m, FLAGS_bw_ops_per_client,
                 FLAGS_client_qd_1m) &&
          run_op("W1M", 1048576, inos_1m, FLAGS_bw_ops_per_client,
                 FLAGS_client_qd_1m);
   }
-  if (FLAGS_trace_latency) {
-    setup_sdk.Close();
-  }
+  setup_sdk.Close();
   return ok;
 }
 

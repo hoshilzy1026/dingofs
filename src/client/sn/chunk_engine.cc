@@ -232,6 +232,8 @@ struct ChunkEngine::Impl {
       std::deque<std::function<void()>> queue;
     };
     std::unordered_map<Ino, AppendSlot> appends;
+    uint64_t read_ops{0};
+    uint64_t write_ops{0};
     std::unordered_set<Ino> exclusive_inos;
     std::unordered_map<Ino, std::deque<std::function<void()>>> exclusive_waits;
 
@@ -1365,6 +1367,7 @@ void ChunkEngine::Impl::ExecuteWriteOnShard(unsigned shard_id, Ino ino,
     return;
   }
 
+  ++ss.write_ops;
   const uint64_t g_start = idx * cfg.chunk_size + chunk_off;
   const uint64_t g_end = g_start + len;
   auto is_deferred = [&](const InodePub::Snapshot& s) -> bool {
@@ -1600,6 +1603,7 @@ void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
   }
   const uint64_t g_start = idx * cfg.chunk_size + chunk_off;
   if (g_start >= snap.length || read_len == 0) {
+    ++ss.read_ops;
     if (trace != nullptr) trace->t3_daos_done_ns = SteadyNs();
     raw_cb(raw_ctx, 0, 0);
     return;
@@ -1611,6 +1615,7 @@ void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
     return;
   }
   if (cs.committed_slices.empty()) {
+    ++ss.read_ops;
     std::memset(dst, 0, valid_len);
     if (trace != nullptr) trace->t3_daos_done_ns = SteadyNs();
     raw_cb(raw_ctx, 0, valid_len);
@@ -1625,6 +1630,7 @@ void ChunkEngine::Impl::ExecuteReadOnShardRaw(unsigned shard_id, Ino ino,
     const uint32_t b_full =
         std::min(cfg.block_size, last.size - b_idx * cfg.block_size);
     if (in_blk == 0 && valid_len == b_full) {
+      ++ss.read_ops;
       FastReadCtx* fctx = ss.AcquireFastReadCtx();
       fctx->impl = this;
       fctx->shard_id = shard_id;
@@ -1719,6 +1725,9 @@ void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
   const uint32_t valid_len = static_cast<uint32_t>(
       std::min<uint64_t>(read_len, snap.length - g_start));
 
+  if (attempt == 0) {
+    ++ss.read_ops;
+  }
   if (cs.view_loaded) {
     ReadFromLoadedView(ss, cs, ino, idx, chunk_off, valid_len, dst, attempt,
                        std::move(cb), trace);
@@ -3428,6 +3437,26 @@ void ChunkEngine::InvalidateLocalCachesForTest(Ino ino) {
     return blockcache::MakeReadyFuture<>();
   });
   impl_->pubs.Erase(ino);
+}
+
+std::vector<ChunkEngine::ShardOpStats> ChunkEngine::GetAndResetShardStats(
+    bool reset) {
+  std::vector<ShardOpStats> out(impl_->shards.size());
+  if (impl_->stopping.load(std::memory_order_acquire)) {
+    return out;
+  }
+  blockcache::RunOnAllAndWait([this, reset, &out](unsigned s) -> blockcache::Future<> {
+    auto& sh = *impl_->shards[s];
+    out[s].shard_id = s;
+    out[s].read_ops = sh.read_ops;
+    out[s].write_ops = sh.write_ops;
+    if (reset) {
+      sh.read_ops = 0;
+      sh.write_ops = 0;
+    }
+    return blockcache::MakeReadyFuture<>();
+  });
+  return out;
 }
 
 void ChunkEngine::SetNowMsForTest(uint64_t now_ms) {

@@ -117,6 +117,13 @@ class ChunkEngine {
   bool IsSelfFenced() const;
   void MarkAllUncommittedLostEio();
 
+  struct ShardOpStats {
+    unsigned shard_id{0};
+    uint64_t read_ops{0};
+    uint64_t write_ops{0};
+  };
+  std::vector<ShardOpStats> GetAndResetShardStats(bool reset = false);
+
   void SetNowMsForTest(uint64_t now_ms);
   void AdvanceNowMsForTest(uint64_t delta_ms);
   uint64_t NowMs() const;
