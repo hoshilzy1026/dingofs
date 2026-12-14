@@ -102,22 +102,24 @@ bool MockDaosTransport::MockPoller::Poll() {
   if (pending_.empty()) {
     return false;
   }
-  bool did_work = false;
+  std::vector<PendingOp> ready;
   const uint64_t now = NowNs();
   for (auto it = pending_.begin(); it != pending_.end();) {
     if (it->ready_ns <= now) {
-      PendingOp op = std::move(*it);
+      ready.push_back(std::move(*it));
       it = pending_.erase(it);
-      inflight_.fetch_sub(1, std::memory_order_release);
-      int rc = 0;
-      uint32_t bytes = 0;
-      owner_->ExecuteOp(op, &rc, &bytes);
-      if (op.cb != nullptr) {
-        op.cb(op.ctx, rc, bytes);
-      }
-      did_work = true;
     } else {
       ++it;
+    }
+  }
+  const bool did_work = !ready.empty();
+  for (auto& op : ready) {
+    inflight_.fetch_sub(1, std::memory_order_release);
+    int rc = 0;
+    uint32_t bytes = 0;
+    owner_->ExecuteOp(op, &rc, &bytes);
+    if (op.cb != nullptr) {
+      op.cb(op.ctx, rc, bytes);
     }
   }
   if (!did_work && !pending_.empty() && mode_ == PollMode::kPowerSave) {

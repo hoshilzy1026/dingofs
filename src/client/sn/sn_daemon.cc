@@ -18,6 +18,7 @@
 
 #include <fcntl.h>
 #include <glog/logging.h>
+#include <pthread.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -28,7 +29,9 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <shared_mutex>
@@ -51,6 +54,101 @@ uint64_t SteadyNs() {
           .count());
 }
 
+class LatencyCollector {
+ public:
+  struct Sample {
+    uint64_t sdk_to_pop{0};
+    uint64_t pop_to_shard{0};
+    uint64_t shard_to_daos{0};
+    uint64_t daos_to_cqe{0};
+    uint64_t daemon_total{0};
+  };
+
+  void Record(const IoTrace& t) {
+    auto diff = [](uint64_t a, uint64_t b) -> uint64_t {
+      return (a > 0 && b >= a) ? (b - a) : 0;
+    };
+    Sample s;
+    s.sdk_to_pop = diff(t.t0_sdk_ns, t.t1_pop_ns);
+    s.pop_to_shard = diff(t.t1_pop_ns, t.t2_shard_ns);
+    s.shard_to_daos = diff(t.t2_shard_ns, t.t3_daos_done_ns);
+    s.daos_to_cqe = diff(t.t3_daos_done_ns, t.t4_cqe_ns);
+    s.daemon_total = diff(t.t1_pop_ns, t.t4_cqe_ns);
+    std::lock_guard<std::mutex> lk(mu_);
+    auto& vec = t.is_write ? writes_ : reads_;
+    if (vec.size() < 200000) {
+      vec.push_back(s);
+    }
+  }
+
+  void Reset() {
+    std::lock_guard<std::mutex> lk(mu_);
+    reads_.clear();
+    writes_.clear();
+  }
+
+  void DumpAndReset(const char* tag) {
+    std::vector<Sample> r, w;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      r.swap(reads_);
+      w.swap(writes_);
+    }
+    DumpOp(tag, "READ", r);
+    DumpOp(tag, "WRITE", w);
+  }
+
+ private:
+  static void DumpStage(const char* stage, std::vector<uint64_t>& vals) {
+    if (vals.empty()) return;
+    std::sort(vals.begin(), vals.end());
+    double sum = 0.0;
+    for (uint64_t v : vals) sum += static_cast<double>(v);
+    auto pct = [&](double q) -> double {
+      size_t idx = static_cast<size_t>(q * static_cast<double>(vals.size() - 1));
+      return static_cast<double>(vals[idx]) / 1000.0;
+    };
+    const double avg = sum / static_cast<double>(vals.size()) / 1000.0;
+    std::fprintf(stderr,
+                 "DAEMON_TRACE stage=%s n=%zu avg_us=%.2f p50_us=%.2f "
+                 "p95_us=%.2f p99_us=%.2f\n",
+                 stage, vals.size(), avg, pct(0.50), pct(0.95), pct(0.99));
+    std::fflush(stderr);
+    LOG(WARNING) << "DAEMON_TRACE stage=" << stage << " n=" << vals.size()
+                 << " avg_us=" << avg << " p50_us=" << pct(0.50)
+                 << " p95_us=" << pct(0.95) << " p99_us=" << pct(0.99);
+  }
+
+  static void DumpOp(const char* tag, const char* op,
+                     const std::vector<Sample>& samples) {
+    if (samples.empty()) return;
+    std::fprintf(stderr, "=== DAEMON_TRACE_BEGIN tag=%s op=%s n=%zu ===\n",
+                 tag, op, samples.size());
+    std::vector<uint64_t> a, b, c, d, tot;
+    a.reserve(samples.size());
+    b.reserve(samples.size());
+    c.reserve(samples.size());
+    d.reserve(samples.size());
+    tot.reserve(samples.size());
+    for (const auto& s : samples) {
+      a.push_back(s.sdk_to_pop);
+      b.push_back(s.pop_to_shard);
+      c.push_back(s.shard_to_daos);
+      d.push_back(s.daos_to_cqe);
+      tot.push_back(s.daemon_total);
+    }
+    DumpStage("1_sdk_to_pop", a);
+    DumpStage("2_pop_to_shard", b);
+    DumpStage("3_shard_to_daos", c);
+    DumpStage("4_daos_to_cqe", d);
+    DumpStage("daemon_total", tot);
+  }
+
+  std::mutex mu_;
+  std::vector<Sample> reads_;
+  std::vector<Sample> writes_;
+};
+
 struct Session {
   uint64_t id{0};
   int conn_fd{-1};
@@ -67,6 +165,8 @@ struct Session {
   uint32_t shadow_sq_head{0};
   std::mutex cq_mu;
   uint32_t shadow_cq_tail{0};
+  std::deque<Cqe> pending_cqes;
+  std::atomic<bool> has_pending_cqes{false};
 
   struct OpenHandle {
     uint32_t fd{0};
@@ -116,19 +216,68 @@ struct Session {
     return true;
   }
 
+  bool FlushPendingCqesLocked() {
+    if (ring == nullptr || draining.load(std::memory_order_acquire) ||
+        pending_cqes.empty()) {
+      if (pending_cqes.empty()) {
+        has_pending_cqes.store(false, std::memory_order_release);
+      }
+      return false;
+    }
+    bool pushed_any = false;
+    const uint32_t head = ring->cq_head.load(std::memory_order_acquire);
+    while (!pending_cqes.empty() &&
+           (shadow_cq_tail - head < kShmCqCapacity)) {
+      ring->cq[shadow_cq_tail % kShmCqCapacity] = pending_cqes.front();
+      pending_cqes.pop_front();
+      ++shadow_cq_tail;
+      pushed_any = true;
+    }
+    if (pushed_any) {
+      ring->cq_tail.store(shadow_cq_tail, std::memory_order_release);
+    }
+    const bool still_pending = !pending_cqes.empty();
+    has_pending_cqes.store(still_pending, std::memory_order_release);
+    if ((pushed_any || still_pending) &&
+        ring->cq_need_wakeup.load(std::memory_order_seq_cst) != 0 &&
+        cq_efd >= 0) {
+      uint64_t one = 1;
+      ssize_t w = ::write(cq_efd, &one, sizeof(one));
+      (void)w;
+    }
+    return pushed_any;
+  }
+
+  bool FlushPendingCqes() {
+    if (!has_pending_cqes.load(std::memory_order_acquire)) {
+      return false;
+    }
+    std::lock_guard<std::mutex> lock(cq_mu);
+    return FlushPendingCqesLocked();
+  }
+
   void PushCqe(const Cqe& cqe) {
     if (ring == nullptr) return;
     std::lock_guard<std::mutex> lock(cq_mu);
-    for (int spin = 0; spin < 200000; ++spin) {
-      if (draining.load(std::memory_order_acquire)) return;
-      const uint32_t head = ring->cq_head.load(std::memory_order_acquire);
-      if (shadow_cq_tail - head < kShmCqCapacity) break;
-      blockcache::CpuRelax();
-    }
     if (draining.load(std::memory_order_acquire)) return;
-    ring->cq[shadow_cq_tail % kShmCqCapacity] = cqe;
-    ++shadow_cq_tail;
-    ring->cq_tail.store(shadow_cq_tail, std::memory_order_release);
+    FlushPendingCqesLocked();
+    if (pending_cqes.empty()) {
+      const uint32_t head = ring->cq_head.load(std::memory_order_acquire);
+      if (shadow_cq_tail - head < kShmCqCapacity) {
+        ring->cq[shadow_cq_tail % kShmCqCapacity] = cqe;
+        ++shadow_cq_tail;
+        ring->cq_tail.store(shadow_cq_tail, std::memory_order_release);
+        if (ring->cq_need_wakeup.load(std::memory_order_seq_cst) != 0 &&
+            cq_efd >= 0) {
+          uint64_t one = 1;
+          ssize_t w = ::write(cq_efd, &one, sizeof(one));
+          (void)w;
+        }
+        return;
+      }
+    }
+    pending_cqes.push_back(cqe);
+    has_pending_cqes.store(true, std::memory_order_release);
     if (ring->cq_need_wakeup.load(std::memory_order_seq_cst) != 0 &&
         cq_efd >= 0) {
       uint64_t one = 1;
@@ -165,10 +314,15 @@ struct Session {
 
   void UnmapAndClose() {
     {
+      std::lock_guard<std::mutex> lock(cq_mu);
+      pending_cqes.clear();
+      has_pending_cqes.store(false, std::memory_order_release);
+      ring = nullptr;
+    }
+    {
       std::unique_lock<std::shared_mutex> lock(seg_mu);
       segments.clear();
     }
-    ring = nullptr;
     ring_region.Reset();
     if (sq_efd >= 0) {
       ::close(sq_efd);
@@ -368,7 +522,7 @@ struct SnDaemon::Impl {
   std::unordered_map<uint64_t, std::unique_ptr<EpollTag>> conn_tags;
   std::unordered_map<uint64_t, std::unique_ptr<EpollTag>> sq_tags;
 
-  std::mutex append_mu;
+  LatencyCollector trace_collector;
   std::mutex teardown_mu;
   std::vector<std::thread> teardown_threads;
   std::thread dispatch_thread;
@@ -645,6 +799,11 @@ struct SnDaemon::Impl {
     const ShmOp op = static_cast<ShmOp>(sqe.op);
     switch (op) {
       case ShmOp::kPing: {
+        if (sqe.aux32_a == 1) {
+          trace_collector.DumpAndReset("PING_DUMP");
+        } else if (sqe.aux32_a == 2) {
+          trace_collector.Reset();
+        }
         CompleteSimple(s, sqe.req_id, 0);
         return;
       }
@@ -670,15 +829,32 @@ struct SnDaemon::Impl {
           Impl* impl;
           uint64_t req_id;
           Ino ino;
+          bool traced{false};
+          IoTrace trace;
         };
-        auto* rctx = new ReadReqCtx{s, this, sqe.req_id, h.ino};
+        auto* rctx = new ReadReqCtx{s, this, sqe.req_id, h.ino,
+                                    cfg.trace_latency, IoTrace{}};
+        IoTrace* trace_ptr = nullptr;
+        if (rctx->traced) {
+          rctx->trace.t0_sdk_ns = sqe.aux64;
+          rctx->trace.t1_pop_ns = SteadyNs();
+          rctx->trace.is_write = false;
+          trace_ptr = &rctx->trace;
+        }
         engine->ReadAsyncRaw(
             h.ino, sqe.offset, dst, sqe.len,
             [](void* raw, int rc, uint32_t bytes) {
               std::unique_ptr<ReadReqCtx> c(static_cast<ReadReqCtx*>(raw));
-              c->impl->CompleteSimple(c->s, c->req_id, rc, c->ino, bytes);
+              uint64_t cqe_ts = 0;
+              if (c->traced) {
+                c->trace.t4_cqe_ns = SteadyNs();
+                cqe_ts = c->trace.t4_cqe_ns;
+                c->impl->trace_collector.Record(c->trace);
+              }
+              c->impl->CompleteSimple(c->s, c->req_id, rc, c->ino, bytes, 0,
+                                      0, cqe_ts);
             },
-            rctx);
+            rctx, trace_ptr);
         return;
       }
       case ShmOp::kWrite: {
@@ -698,21 +874,57 @@ struct SnDaemon::Impl {
           CompleteSimple(s, sqe.req_id, -EINVAL);
           return;
         }
-        uint64_t write_off = sqe.offset;
+        const uint64_t write_off = sqe.offset;
         const bool is_append =
             (h.flags & kSqFlagAppend) != 0 || (sqe.flags & kSqFlagAppend) != 0;
         const bool is_direct = (sqe.flags & kSqFlagDirect) != 0;
         const bool is_sync = (sqe.flags & kSqFlagSync) != 0;
 
         if (is_append) {
-          std::lock_guard<std::mutex> alk(append_mu);
-          Attr cur{};
-          const int arc = engine->Stat(h.ino, &cur);
-          if (arc != 0) {
-            CompleteSimple(s, sqe.req_id, arc);
-            return;
+          std::shared_ptr<std::vector<uint8_t>> buf;
+          const void* payload = src;
+          ChunkEngine::WriteFlags wf;
+          wf.o_direct = is_direct;
+          wf.o_sync = is_sync;
+          wf.is_zero_copy = is_direct;
+          if (!is_direct) {
+            buf = std::make_shared<std::vector<uint8_t>>(src, src + sqe.len);
+            payload = buf->data();
           }
-          write_off = cur.length;
+          std::shared_ptr<IoTrace> trace;
+          if (cfg.trace_latency) {
+            trace = std::make_shared<IoTrace>();
+            trace->t0_sdk_ns = sqe.aux64;
+            trace->t1_pop_ns = SteadyNs();
+            trace->is_write = true;
+          }
+          const uint32_t wlen = sqe.len;
+          const Ino wino = h.ino;
+          const uint64_t req_id = sqe.req_id;
+          engine->AppendWriteAsync(
+              wino, payload, wlen, wf,
+              [this, s, buf, trace, req_id, wino, wlen](
+                  int rc, uint64_t actual_off) {
+                int out_rc = (rc == -kDerCsum) ? -EIO : rc;
+                if (out_rc == 0) {
+                  NotifyInodeAsync(
+                      wino, static_cast<int64_t>(actual_off),
+                      static_cast<int64_t>(wlen),
+                      [this, s, trace, req_id, wino, wlen]() {
+                        uint64_t cqe_ts = 0;
+                        if (trace) {
+                          trace->t4_cqe_ns = SteadyNs();
+                          cqe_ts = trace->t4_cqe_ns;
+                          trace_collector.Record(*trace);
+                        }
+                        CompleteSimple(s, req_id, 0, wino, wlen, 0, 0, cqe_ts);
+                      });
+                  return;
+                }
+                CompleteSimple(s, req_id, out_rc, wino, 0);
+              },
+              trace.get());
+          return;
         }
 
         if (is_direct) {
@@ -723,9 +935,18 @@ struct SnDaemon::Impl {
             Ino ino;
             uint64_t off;
             uint32_t len;
+            bool traced{false};
+            IoTrace trace;
           };
           auto* wctx = new ZcWriteCtx{s, this, sqe.req_id, h.ino, write_off,
-                                      sqe.len};
+                                      sqe.len, cfg.trace_latency, IoTrace{}};
+          IoTrace* trace_ptr = nullptr;
+          if (wctx->traced) {
+            wctx->trace.t0_sdk_ns = sqe.aux64;
+            wctx->trace.t1_pop_ns = SteadyNs();
+            wctx->trace.is_write = true;
+            trace_ptr = &wctx->trace;
+          }
           ChunkEngine::WriteFlags wf;
           wf.o_direct = true;
           wf.o_sync = is_sync;
@@ -745,18 +966,31 @@ struct SnDaemon::Impl {
                       raw_c->ino, static_cast<int64_t>(raw_c->off),
                       static_cast<int64_t>(raw_c->len), [raw_c]() {
                         std::unique_ptr<ZcWriteCtx> g(raw_c);
+                        uint64_t cqe_ts = 0;
+                        if (g->traced) {
+                          g->trace.t4_cqe_ns = SteadyNs();
+                          cqe_ts = g->trace.t4_cqe_ns;
+                          g->impl->trace_collector.Record(g->trace);
+                        }
                         g->impl->CompleteSimple(g->s, g->req_id, 0, g->ino,
-                                                g->len);
+                                                g->len, 0, 0, cqe_ts);
                       });
                   return;
                 }
                 c->impl->CompleteSimple(c->s, c->req_id, out_rc, c->ino, 0);
               },
-              wctx);
+              wctx, trace_ptr);
         } else {
           // P1-7: Buffered writes copy data into daemon private buffer before
           // issuing WriteAsync so client may immediately reuse its SHM buffer.
           auto buf = std::make_shared<std::vector<uint8_t>>(src, src + sqe.len);
+          std::shared_ptr<IoTrace> trace;
+          if (cfg.trace_latency) {
+            trace = std::make_shared<IoTrace>();
+            trace->t0_sdk_ns = sqe.aux64;
+            trace->t1_pop_ns = SteadyNs();
+            trace->is_write = true;
+          }
           ChunkEngine::WriteFlags wf;
           wf.o_direct = false;
           wf.o_sync = is_sync;
@@ -766,17 +1000,25 @@ struct SnDaemon::Impl {
           const uint64_t req_id = sqe.req_id;
           engine->WriteAsync(
               wino, write_off, buf->data(), wlen, wf,
-              [this, s, buf, req_id, wino, write_off, wlen](int rc) {
+              [this, s, buf, trace, req_id, wino, write_off, wlen](int rc) {
                 if (rc == 0) {
                   NotifyInodeAsync(wino, static_cast<int64_t>(write_off),
                                    static_cast<int64_t>(wlen),
-                                   [this, s, req_id, wino, wlen]() {
-                                     CompleteSimple(s, req_id, 0, wino, wlen);
+                                   [this, s, trace, req_id, wino, wlen]() {
+                                     uint64_t cqe_ts = 0;
+                                     if (trace) {
+                                       trace->t4_cqe_ns = SteadyNs();
+                                       cqe_ts = trace->t4_cqe_ns;
+                                       trace_collector.Record(*trace);
+                                     }
+                                     CompleteSimple(s, req_id, 0, wino, wlen,
+                                                    0, 0, cqe_ts);
                                    });
                   return;
                 }
                 CompleteSimple(s, req_id, rc, wino, 0);
-              });
+              },
+              trace.get());
         }
         return;
       }
@@ -894,7 +1136,7 @@ struct SnDaemon::Impl {
           Attr merged = mattr;
           if (rc == 0 && merged.type == FileType::kFile) {
             Attr eng_attr{};
-            if (engine->Stat(ino, &eng_attr) == 0) {
+            if (engine->TryGetCachedStat(ino, &eng_attr)) {
               if (eng_attr.length > merged.length ||
                   eng_attr.mtime_ns > merged.mtime_ns) {
                 merged.length = eng_attr.length;
@@ -1005,38 +1247,45 @@ struct SnDaemon::Impl {
                                       CompleteSimple(s, req_id, orc);
                                       return;
                                     }
-                                    uint64_t seq = 0;
-                                    const int eorc =
-                                        engine->Open(attr.ino, &seq);
-                                    if (eorc != 0) {
-                                      meta->CloseSession(attr.ino, tok,
-                                                         [](int) {});
-                                      CompleteSimple(s, req_id, eorc);
-                                      return;
-                                    }
-                                    uint32_t fd_num = 0;
-                                    {
-                                      std::lock_guard<std::mutex> lk(s->fd_mu);
-                                      fd_num = s->next_fd++;
-                                      s->fds.emplace(
-                                          fd_num, Session::OpenHandle{
-                                                      fd_num, attr.ino, flags,
-                                                      seq, tok});
-                                    }
-                                    if (out_cap >= sizeof(ShmAttrWire)) {
-                                      uint8_t* out = nullptr;
-                                      if (s->ResolveSlice(pool_id, seg_off,
-                                                          sizeof(ShmAttrWire),
-                                                          &out)) {
-                                        EncodeAttrWire(attr, out);
-                                      }
-                                    }
-                                    NotifyEntryAsync(
-                                        parent, name, attr.ino, false,
-                                        [this, s, req_id, ino = attr.ino,
-                                         fd_num, tok]() {
-                                          CompleteSimple(s, req_id, 0, ino, 0,
-                                                         fd_num, 0, tok);
+                                    engine->OpenAsync(
+                                        attr.ino,
+                                        [this, s, parent, name, attr, flags,
+                                         req_id, pool_id, seg_off, out_cap,
+                                         tok](int eorc, uint64_t seq) {
+                                          if (eorc != 0) {
+                                            meta->CloseSession(attr.ino, tok,
+                                                               [](int) {});
+                                            CompleteSimple(s, req_id, eorc);
+                                            return;
+                                          }
+                                          uint32_t fd_num = 0;
+                                          {
+                                            std::lock_guard<std::mutex> lk(
+                                                s->fd_mu);
+                                            fd_num = s->next_fd++;
+                                            s->fds.emplace(
+                                                fd_num,
+                                                Session::OpenHandle{
+                                                    fd_num, attr.ino, flags,
+                                                    seq, tok});
+                                          }
+                                          if (out_cap >= sizeof(ShmAttrWire)) {
+                                            uint8_t* out = nullptr;
+                                            if (s->ResolveSlice(
+                                                    pool_id, seg_off,
+                                                    sizeof(ShmAttrWire),
+                                                    &out)) {
+                                              EncodeAttrWire(attr, out);
+                                            }
+                                          }
+                                          NotifyEntryAsync(
+                                              parent, name, attr.ino, false,
+                                              [this, s, req_id, ino = attr.ino,
+                                               fd_num, tok]() {
+                                                CompleteSimple(s, req_id, 0,
+                                                               ino, 0, fd_num,
+                                                               0, tok);
+                                              });
                                         });
                                   });
               });
@@ -1080,21 +1329,23 @@ struct SnDaemon::Impl {
               CompleteSimple(s, req_id, orc);
               return;
             }
-            uint64_t seq = 0;
-            const int eorc = engine->Open(ino, &seq);
-            if (eorc != 0) {
-              meta->CloseSession(ino, tok, [](int) {});
-              CompleteSimple(s, req_id, eorc);
-              return;
-            }
-            uint32_t fd_num = 0;
-            {
-              std::lock_guard<std::mutex> lk(s->fd_mu);
-              fd_num = s->next_fd++;
-              s->fds.emplace(fd_num, Session::OpenHandle{
-                                         fd_num, ino, handle_flags, seq, tok});
-            }
-            CompleteSimple(s, req_id, 0, ino, 0, fd_num, 0, tok);
+            engine->OpenAsync(ino, [this, s, ino, handle_flags, req_id, tok](
+                                       int eorc, uint64_t seq) {
+              if (eorc != 0) {
+                meta->CloseSession(ino, tok, [](int) {});
+                CompleteSimple(s, req_id, eorc);
+                return;
+              }
+              uint32_t fd_num = 0;
+              {
+                std::lock_guard<std::mutex> lk(s->fd_mu);
+                fd_num = s->next_fd++;
+                s->fds.emplace(
+                    fd_num, Session::OpenHandle{
+                                fd_num, ino, handle_flags, seq, tok});
+              }
+              CompleteSimple(s, req_id, 0, ino, 0, fd_num, 0, tok);
+            });
           };
           if (use_reattach) {
             meta->ReattachOpenSession(ino, tok, std::move(after_session));
@@ -1119,12 +1370,15 @@ struct SnDaemon::Impl {
         const uint64_t req_id = sqe.req_id;
         flocks.RequestLock(h.ino, s->id, h.fd, FlockOp::kUnlock, true,
                            [](int) {});
-        uint64_t seq = h.seen_wb_err_seq;
-        const int crc = engine->Close(h.ino, &seq);
-        meta->CloseSession(h.ino, h.mds_session_id,
-                           [this, s, req_id, crc, h](int rc) {
-          CompleteSimple(s, req_id, crc != 0 ? crc : rc, h.ino);
-        });
+        engine->CloseAsync(
+            h.ino, h.seen_wb_err_seq,
+            [this, s, req_id, h](int crc, uint64_t) {
+              meta->CloseSession(h.ino, h.mds_session_id,
+                                 [this, s, req_id, crc, h](int rc) {
+                                   CompleteSimple(s, req_id,
+                                                  crc != 0 ? crc : rc, h.ino);
+                                 });
+            });
         return;
       }
       case ShmOp::kMkdir: {
@@ -1723,6 +1977,7 @@ struct SnDaemon::Impl {
   }
 
   void DispatchLoop() {
+    ::pthread_setname_np(::pthread_self(), "sn_dispatch");
     uint64_t active_until_ns = 0;
     std::vector<std::shared_ptr<Session>> snap;
     struct epoll_event events[64];
@@ -1740,9 +1995,16 @@ struct SnDaemon::Impl {
       }
 
       bool any_work = false;
+      bool any_pending_cqe = false;
       for (const auto& s : snap) {
+        if (s->FlushPendingCqes()) {
+          any_work = true;
+        }
         if (DrainSessionSq(s)) {
           any_work = true;
+        }
+        if (s->has_pending_cqes.load(std::memory_order_acquire)) {
+          any_pending_cqe = true;
         }
       }
       if (any_work) {
@@ -1781,7 +2043,8 @@ struct SnDaemon::Impl {
         continue;
       }
 
-      const int ne = ::epoll_wait(epoll_fd, events, 64, 10);
+      const int ne =
+          ::epoll_wait(epoll_fd, events, 64, any_pending_cqe ? 1 : 10);
       for (const auto& s : snap) {
         s->ring->sq_need_wakeup.store(0, std::memory_order_relaxed);
       }
@@ -1930,6 +2193,9 @@ void SnDaemon::Stop() {
   }
   if (impl_->dispatch_thread.joinable()) {
     impl_->dispatch_thread.join();
+  }
+  if (impl_->cfg.trace_latency) {
+    impl_->trace_collector.DumpAndReset("STOP");
   }
 
   impl_->flocks.ClearAllForShutdown();

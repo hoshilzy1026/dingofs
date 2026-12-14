@@ -84,15 +84,27 @@ class ChunkEngine {
   // Async variants for concurrent chaos drivers.
   using StatusCb = std::function<void(int rc)>;
   using ReadCb = std::function<void(int rc, uint32_t bytes)>;
+  using OpenCb = std::function<void(int rc, uint64_t wb_err_seq)>;
+  using StatCb = std::function<void(int rc, const Attr& attr)>;
+  using AppendWriteCb = std::function<void(int rc, uint64_t write_off)>;
   using RawStatusCb = void (*)(void* ctx, int rc);
   using RawReadCb = void (*)(void* ctx, int rc, uint32_t bytes);
+  void OpenAsync(Ino ino, OpenCb cb);
+  void StatAsync(Ino ino, StatCb cb);
+  bool TryGetCachedStat(Ino ino, Attr* out_attr) const;
+  void CloseAsync(Ino ino, uint64_t seen_wb_err_seq, OpenCb cb);
+  void AppendWriteAsync(Ino ino, const void* data, uint32_t len,
+                        WriteFlags flags, AppendWriteCb cb,
+                        IoTrace* trace = nullptr);
   void WriteAsync(Ino ino, uint64_t off, const void* data, uint32_t len,
-                  WriteFlags flags, StatusCb cb);
-  void ReadAsync(Ino ino, uint64_t off, void* buf, uint32_t len, ReadCb cb);
+                  WriteFlags flags, StatusCb cb, IoTrace* trace = nullptr);
+  void ReadAsync(Ino ino, uint64_t off, void* buf, uint32_t len, ReadCb cb,
+                 IoTrace* trace = nullptr);
   void WriteAsyncRaw(Ino ino, uint64_t off, const void* data, uint32_t len,
-                     WriteFlags flags, RawStatusCb cb, void* ctx);
+                     WriteFlags flags, RawStatusCb cb, void* ctx,
+                     IoTrace* trace = nullptr);
   void ReadAsyncRaw(Ino ino, uint64_t off, void* buf, uint32_t len,
-                    RawReadCb cb, void* ctx);
+                    RawReadCb cb, void* ctx, IoTrace* trace = nullptr);
   void FsyncAsync(Ino ino, uint64_t* seen_wb_err_seq, StatusCb cb);
   void TruncateAsync(Ino ino, uint64_t new_len, StatusCb cb);
   void FallocateAsync(Ino ino, FallocateMode mode, uint64_t off, uint64_t len,

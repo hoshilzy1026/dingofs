@@ -60,6 +60,7 @@ class SnSdkClient {
     uint64_t hugepage_reserve_pages{kDefaultHugePageReserve};
     uint32_t cq_spin_us{50};
     uint32_t rpc_timeout_ms{10000};
+    bool trace_latency{false};
   };
 
   explicit SnSdkClient(Config cfg);
@@ -128,6 +129,8 @@ class SnSdkClient {
                   bool o_direct = false, uint32_t* bytes_written = nullptr);
 
   // Metrics & test hooks.
+  void ResetLatencyTrace();
+  void DumpLatencyTrace(const char* label);
   uint64_t ReplayCount() const noexcept;
   uint64_t SessionId() const noexcept;
   ControlRingMem* RawRingForTest();

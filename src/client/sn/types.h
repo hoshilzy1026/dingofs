@@ -139,6 +139,16 @@ struct PeerCred {
   std::vector<uint32_t> groups;
 };
 
+// Optional 5-stage QD=1 latency breakdown trace (disabled unless requested).
+struct IoTrace {
+  uint64_t t0_sdk_ns{0};
+  uint64_t t1_pop_ns{0};
+  uint64_t t2_shard_ns{0};
+  uint64_t t3_daos_done_ns{0};
+  uint64_t t4_cqe_ns{0};
+  bool is_write{false};
+};
+
 }  // namespace sn
 }  // namespace client
 }  // namespace dingofs

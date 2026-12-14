@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "blockcache/core/runtime/smp.h"
 #include "client/sn/chunk_engine.h"
 #include "client/sn/memory_async_meta.h"
 #include "client/sn/mock_daos_transport.h"
@@ -822,6 +823,107 @@ TEST(ChunkEngineTest, T28_UncertainSetAttrPunchHoleAndNoDoubleCollapseRange) {
             0);
   ASSERT_EQ(h.engine->Stat(1028, &a), 0);
   EXPECT_EQ(a.length, 16384u);
+}
+
+TEST(ChunkEngineTest, CrossChunkReadUncachedAsync) {
+  Harness h(1024ULL * 1024ULL, 64U * 1024U);
+  ASSERT_EQ(h.engine->CreateFile(1029, 0), 0);
+
+  const uint64_t off = 1024ULL * 1024ULL - 4096ULL;
+  auto payload = Pattern(8192, 0x6D);
+  ASSERT_EQ(h.engine->Write(1029, off, payload.data(), payload.size()), 0);
+  ASSERT_EQ(h.engine->Fsync(1029), 0);
+
+  // Drop InodePub and local chunk views so ReadAsync hits uncached !pub path.
+  h.engine->InvalidateLocalCachesForTest(1029);
+
+  std::vector<uint8_t> out(8192, 0);
+  std::latch done(1);
+  int rrc = -1;
+  uint32_t rbytes = 0;
+  h.engine->ReadAsync(1029, off, out.data(), out.size(),
+                      [&](int rc, uint32_t bytes) {
+                        rrc = rc;
+                        rbytes = bytes;
+                        done.count_down();
+                      });
+  done.wait();
+  EXPECT_EQ(rrc, 0);
+  EXPECT_EQ(rbytes, 8192U);
+  EXPECT_EQ(out, payload);
+}
+
+TEST(ChunkEngineTest, FsyncNoSameShardInline) {
+  Harness h(1024ULL * 1024ULL, 64U * 1024U);
+  const Ino ino = 1030;
+  ASSERT_EQ(h.engine->CreateFile(ino, 0), 0);
+  const unsigned ino_shard = h.engine->InoCoreOf(ino);
+
+  // Pick a chunk whose owner shard differs from ino_shard.
+  ChunkIdx target_cidx = 1;
+  while (h.engine->ChunkCoreOf(ino, target_cidx) == ino_shard) {
+    ++target_cidx;
+  }
+
+  const uint64_t write_off = target_cidx * (1024ULL * 1024ULL);
+  auto payload = Pattern(4096, 0x5A);
+
+  std::atomic<bool> on_ino_shard{false};
+  std::atomic<bool> write_acked{false};
+  std::atomic<int> fsync_rc{-1};
+  std::latch fsync_done(1);
+
+  // Occupy ino_shard briefly while another shard finishes buffered WriteAsync
+  // (which pushes MarkDirty into ino_shard MPSC inbox before write_acked=true).
+  // Then call FsyncAsync FROM ino_shard itself: EnqueueToShard must queue behind
+  // MarkDirty in the inbox rather than inlining ahead of it.
+  std::thread caller([&]() {
+    blockcache::RunOnAndWait(ino_shard, [&]() -> blockcache::Future<> {
+      on_ino_shard.store(true, std::memory_order_release);
+      while (!write_acked.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      h.engine->FsyncAsync(ino, nullptr, [&](int rc) {
+        fsync_rc.store(rc, std::memory_order_release);
+        fsync_done.count_down();
+      });
+      co_return;
+    });
+  });
+
+  while (!on_ino_shard.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::latch w_done(1);
+  int wrc = -1;
+  h.engine->WriteAsync(ino, write_off, payload.data(), payload.size(), {},
+                       [&](int rc) {
+                         wrc = rc;
+                         w_done.count_down();
+                       });
+  w_done.wait();
+  ASSERT_EQ(wrc, 0);
+  write_acked.store(true, std::memory_order_release);
+
+  caller.join();
+  fsync_done.wait();
+  EXPECT_EQ(fsync_rc.load(), 0);
+
+  // Verify MarkDirty was NOT bypassed: chunk slice must be committed in MDS.
+  std::latch rs_done(1);
+  int rsrc = -1;
+  std::vector<Slice> slices;
+  h.meta->ReadSlice(
+      ino, target_cidx, 0, true,
+      [&](int rc, uint64_t, const std::vector<Slice>& s,
+          const std::vector<SliceId>&) {
+                      rsrc = rc;
+                      slices = s;
+                      rs_done.count_down();
+                    });
+  rs_done.wait();
+  EXPECT_EQ(rsrc, 0);
+  EXPECT_FALSE(slices.empty());
 }
 
 }  // namespace

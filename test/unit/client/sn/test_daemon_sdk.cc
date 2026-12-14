@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <set>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -873,6 +874,212 @@ TEST(SnDaemonSdkTest, N7_DaemonRestartReplaysReadsNeverReplaysDirectOrAppendWrit
     ::close(lfd);
     srv.join();
   }
+}
+
+TEST(SnDaemonSdkTest, PendingCqeNoSpinNoOverwrite) {
+  DaemonHarness h("pending_cqe");
+  SnSdkClient sdk(h.MakeSdkConfig());
+  ASSERT_EQ(sdk.Connect(), 0);
+  ControlRingMem* ring = sdk.RawRingForTest();
+  ASSERT_NE(ring, nullptr);
+
+  SnSdkClient probe_sdk(h.MakeSdkConfig());
+  ASSERT_EQ(probe_sdk.Connect(), 0);
+
+  constexpr uint32_t kTotal = 400;
+  uint32_t pushed = 0;
+  std::set<uint64_t> seen_ids;
+
+  // Push > kShmCqCapacity (256) kPing SQEs without advancing cq_head so the CQ
+  // fills up and remaining CQEs queue into pending_cqes (zero spin, zero overwrite).
+  const auto push_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pushed < kTotal && std::chrono::steady_clock::now() < push_deadline) {
+    const uint32_t sq_h = ring->sq_head.load(std::memory_order_acquire);
+    const uint32_t sq_t = ring->sq_tail.load(std::memory_order_relaxed);
+    if (sq_t - sq_h < kShmSqCapacity) {
+      Sqe sqe{};
+      sqe.req_id = pushed + 1;
+      sqe.op = static_cast<uint16_t>(ShmOp::kPing);
+      ring->sq[sq_t & (kShmSqCapacity - 1)] = sqe;
+      ring->sq_tail.store(sq_t + 1, std::memory_order_release);
+      ++pushed;
+    } else {
+      std::this_thread::yield();
+    }
+  }
+  ASSERT_EQ(pushed, kTotal);
+
+  const auto wait_sq_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (ring->sq_head.load(std::memory_order_acquire) < kTotal &&
+         std::chrono::steady_clock::now() < wait_sq_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_EQ(ring->sq_head.load(std::memory_order_acquire), kTotal);
+  EXPECT_EQ(ring->cq_tail.load(std::memory_order_acquire), kShmCqCapacity);
+  EXPECT_EQ(ring->cq[0].req_id, 1ULL);
+
+  // Dispatch loop must remain completely responsive to other sessions.
+  const auto ping_start = std::chrono::steady_clock::now();
+  EXPECT_EQ(probe_sdk.Ping(), 0);
+  const auto ping_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - ping_start).count();
+  EXPECT_LT(ping_ms, 500);
+
+  // Now drain CQ and verify all 400 CQEs arrive intact from pending_cqes.
+  const auto drain_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  uint32_t cq_h = ring->cq_head.load(std::memory_order_acquire);
+  while (seen_ids.size() < kTotal &&
+         std::chrono::steady_clock::now() < drain_deadline) {
+    const uint32_t cq_t = ring->cq_tail.load(std::memory_order_acquire);
+    if (cq_h == cq_t) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      continue;
+    }
+    while (cq_h != cq_t) {
+      const Cqe c = ring->cq[cq_h & (kShmCqCapacity - 1)];
+      EXPECT_EQ(c.status, 0);
+      seen_ids.insert(c.req_id);
+      ++cq_h;
+    }
+    ring->cq_head.store(cq_h, std::memory_order_release);
+  }
+  EXPECT_EQ(seen_ids.size(), kTotal);
+  EXPECT_EQ(*seen_ids.begin(), 1ULL);
+  EXPECT_EQ(*seen_ids.rbegin(), kTotal);
+
+  probe_sdk.Close();
+  sdk.Close();
+}
+
+TEST(SnDaemonSdkTest, AsyncConcurrentOAppend) {
+  DaemonHarness h("async_oappend");
+  SnSdkClient setup(h.MakeSdkConfig());
+  ASSERT_EQ(setup.Connect(), 0);
+
+  uint32_t cfd = 0;
+  Attr fattr{};
+  ASSERT_EQ(setup.Create(kRootIno, "append_target", 0644, O_RDWR, &cfd, &fattr),
+            0);
+  ASSERT_EQ(setup.CloseFd(cfd), 0);
+  setup.Close();
+
+  constexpr int kThreads = 4;
+  constexpr int kOpsPerThread = 12;
+  constexpr uint32_t kRecLen = 512;
+  std::vector<std::thread> workers;
+  std::atomic<int> errs{0};
+
+  for (int t = 0; t < kThreads; ++t) {
+    workers.emplace_back([&, t]() {
+      SnSdkClient sdk(h.MakeSdkConfig());
+      if (sdk.Connect() != 0) {
+        errs.fetch_add(1);
+        return;
+      }
+      uint32_t fd = 0;
+      if (sdk.Open(fattr.ino, O_RDWR | O_APPEND, &fd) != 0) {
+        errs.fetch_add(1);
+        return;
+      }
+      for (int i = 0; i < kOpsPerThread; ++i) {
+        const uint8_t tag = static_cast<uint8_t>(0x30 + t * 16 + i);
+        std::vector<uint8_t> rec(kRecLen, tag);
+        const bool direct = ((i % 2) == 1);
+        uint32_t written = 0;
+        if (sdk.WriteAppend(fd, rec.data(), kRecLen, direct, &written) != 0 ||
+            written != kRecLen) {
+          errs.fetch_add(1);
+        }
+      }
+      if (sdk.Fsync(fd) != 0 || sdk.CloseFd(fd) != 0) {
+        errs.fetch_add(1);
+      }
+      sdk.Close();
+    });
+  }
+  for (auto& th : workers) th.join();
+  EXPECT_EQ(errs.load(), 0);
+
+  SnSdkClient verifier(h.MakeSdkConfig());
+  ASSERT_EQ(verifier.Connect(), 0);
+  Attr st{};
+  ASSERT_EQ(verifier.Stat(fattr.ino, &st), 0);
+  const uint64_t expected_len =
+      static_cast<uint64_t>(kThreads * kOpsPerThread) * kRecLen;
+  EXPECT_EQ(st.length, expected_len);
+
+  uint32_t rfd = 0;
+  ASSERT_EQ(verifier.Open(fattr.ino, O_RDONLY, &rfd), 0);
+  std::vector<uint8_t> buf(expected_len, 0);
+  uint32_t rb = 0;
+  ASSERT_EQ(verifier.Pread(rfd, 0, buf.data(), buf.size(), &rb), 0);
+  EXPECT_EQ(rb, expected_len);
+
+  // Every 512-byte record must be completely uniform (no torn/overlapped appends)
+  // and each record tag must appear once.
+  std::set<uint8_t> seen_tags;
+  for (size_t off = 0; off < expected_len; off += kRecLen) {
+    const uint8_t tag = buf[off];
+    for (size_t j = 1; j < kRecLen; ++j) {
+      ASSERT_EQ(buf[off + j], tag) << "Torn O_APPEND record at off=" << off;
+    }
+    EXPECT_TRUE(seen_tags.insert(tag).second) << "Duplicate tag=" << int(tag);
+  }
+  EXPECT_EQ(seen_tags.size(), static_cast<size_t>(kThreads * kOpsPerThread));
+  verifier.CloseFd(rfd);
+  verifier.Close();
+}
+
+TEST(SnDaemonSdkTest, AsyncCloseNonBlocking) {
+  DaemonHarness h("async_close_nonblock");
+  SnSdkClient sdk_a(h.MakeSdkConfig());
+  SnSdkClient sdk_b(h.MakeSdkConfig());
+  ASSERT_EQ(sdk_a.Connect(), 0);
+  ASSERT_EQ(sdk_b.Connect(), 0);
+
+  uint32_t fda = 0, fdb = 0;
+  Attr aa{}, ab{};
+  ASSERT_EQ(sdk_a.Create(kRootIno, "close_slow", 0644, O_RDWR, &fda, &aa), 0);
+  ASSERT_EQ(sdk_b.Create(kRootIno, "fast_probe", 0644, O_RDWR, &fdb, &ab), 0);
+
+  std::vector<uint8_t> pa(4096, 0xAA), pb(4096, 0xBB);
+  ASSERT_EQ(sdk_a.Pwrite(fda, 0, pa.data(), pa.size()), 0);
+  ASSERT_EQ(sdk_b.Pwrite(fdb, 0, pb.data(), pb.size()), 0);
+  ASSERT_EQ(sdk_b.Fsync(fdb), 0);
+
+  // Hold FlushFile inside CloseFd on Session A.
+  auto hold_flush = h.meta->HoldNextOp(MemoryAsyncMeta::OpType::kFlushFile);
+  std::atomic<int> close_rc{-1};
+  std::atomic<bool> close_done{false};
+  std::thread closer([&]() {
+    close_rc.store(sdk_a.CloseFd(fda));
+    close_done.store(true, std::memory_order_release);
+  });
+
+  ASSERT_TRUE(hold_flush->WaitArrived(5000));
+  EXPECT_FALSE(close_done.load(std::memory_order_acquire));
+
+  // Session B must NOT be blocked while Session A CloseFd is in flight.
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_EQ(sdk_b.Ping(), 0);
+    std::vector<uint8_t> rb(4096, 0);
+    uint32_t got = 0;
+    ASSERT_EQ(sdk_b.Pread(fdb, 0, rb.data(), rb.size(), &got), 0);
+    EXPECT_EQ(got, 4096U);
+    EXPECT_EQ(rb, pb);
+  }
+  EXPECT_FALSE(close_done.load(std::memory_order_acquire));
+
+  hold_flush->Release();
+  closer.join();
+  EXPECT_EQ(close_rc.load(), 0);
+
+  sdk_b.CloseFd(fdb);
+  sdk_a.Close();
+  sdk_b.Close();
 }
 
 }  // namespace

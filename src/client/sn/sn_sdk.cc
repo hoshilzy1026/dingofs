@@ -134,6 +134,8 @@ struct SnSdkClient::Impl {
     std::condition_variable cv;
     bool done{false};
     bool disconnected{false};
+    bool trace_cqe{false};
+    uint64_t t0_ns{0};
     Cqe cqe{};
   };
 
@@ -168,6 +170,16 @@ struct SnSdkClient::Impl {
 
   bool poller_active{false};
   std::unordered_map<uint64_t, std::shared_ptr<WaitState>> waiters;
+  std::mutex trace_mu;
+  std::vector<uint64_t> cqe_to_sdk_samples;
+  std::vector<uint64_t> e2e_samples;
+
+  static uint64_t SteadyNs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+  }
 
   explicit Impl(Config c) : cfg(std::move(c)) {}
 
@@ -367,6 +379,14 @@ struct SnSdkClient::Impl {
     }
 
     auto ws = std::make_shared<WaitState>();
+    if (cfg.trace_latency &&
+        (sqe.op == static_cast<uint16_t>(ShmOp::kRead) ||
+         sqe.op == static_cast<uint16_t>(ShmOp::kWrite))) {
+      const uint64_t now_ns = SteadyNs();
+      sqe.aux64 = now_ns;
+      ws->trace_cqe = true;
+      ws->t0_ns = now_ns;
+    }
     {
       std::lock_guard<std::mutex> wlk(waiters_mu);
       if (sqe.req_id == 0) {
@@ -550,16 +570,34 @@ struct SnSdkClient::Impl {
     }
     ring->cq_head.store(head, std::memory_order_release);
 
-    std::lock_guard<std::mutex> wlk(waiters_mu);
-    for (const auto& cqe : batch) {
-      auto it = waiters.find(cqe.req_id);
-      if (it == waiters.end()) continue;
-      auto ws = it->second;
-      waiters.erase(it);
-      std::lock_guard<std::mutex> slk(ws->mu);
-      ws->cqe = cqe;
-      ws->done = true;
-      ws->cv.notify_all();
+    std::vector<std::pair<uint64_t, uint64_t>> trace_obs;
+    {
+      std::lock_guard<std::mutex> wlk(waiters_mu);
+      for (const auto& cqe : batch) {
+        auto it = waiters.find(cqe.req_id);
+        if (it == waiters.end()) continue;
+        auto ws = it->second;
+        waiters.erase(it);
+        if (ws->trace_cqe && cqe.val64 != 0) {
+          const uint64_t t5 = SteadyNs();
+          const uint64_t c2s = (t5 >= cqe.val64) ? (t5 - cqe.val64) : 0;
+          const uint64_t e2e = (t5 >= ws->t0_ns) ? (t5 - ws->t0_ns) : 0;
+          trace_obs.emplace_back(c2s, e2e);
+        }
+        std::lock_guard<std::mutex> slk(ws->mu);
+        ws->cqe = cqe;
+        ws->done = true;
+        ws->cv.notify_all();
+      }
+    }
+    if (!trace_obs.empty()) {
+      std::lock_guard<std::mutex> tlk(trace_mu);
+      for (const auto& p : trace_obs) {
+        if (cqe_to_sdk_samples.size() < 200000) {
+          cqe_to_sdk_samples.push_back(p.first);
+          e2e_samples.push_back(p.second);
+        }
+      }
     }
   }
 
@@ -1582,6 +1620,61 @@ int SnSdkClient::WriteAppend(uint32_t fd, const void* src, uint32_t len,
   }
   return PwriteShm(fd, 0, sb.buf, len, o_direct, /*o_sync=*/false,
                    /*o_append=*/true, bytes_written);
+}
+
+void SnSdkClient::ResetLatencyTrace() {
+  if (IsConnected()) {
+    Cqe cqe{};
+    impl_->CallOp(
+        Impl::OpClass::kIdempotentRead,
+        [](Sqe* s) {
+          s->op = static_cast<uint16_t>(ShmOp::kPing);
+          s->aux32_a = 2;
+          return 0;
+        },
+        &cqe);
+  }
+  std::lock_guard<std::mutex> tlk(impl_->trace_mu);
+  impl_->cqe_to_sdk_samples.clear();
+  impl_->e2e_samples.clear();
+}
+
+void SnSdkClient::DumpLatencyTrace(const char* label) {
+  if (IsConnected()) {
+    Cqe cqe{};
+    impl_->CallOp(
+        Impl::OpClass::kIdempotentRead,
+        [](Sqe* s) {
+          s->op = static_cast<uint16_t>(ShmOp::kPing);
+          s->aux32_a = 1;
+          return 0;
+        },
+        &cqe);
+  }
+  std::vector<uint64_t> c2s, e2e;
+  {
+    std::lock_guard<std::mutex> tlk(impl_->trace_mu);
+    c2s.swap(impl_->cqe_to_sdk_samples);
+    e2e.swap(impl_->e2e_samples);
+  }
+  auto print_vec = [&](const char* stage, std::vector<uint64_t>& v) {
+    if (v.empty()) return;
+    std::sort(v.begin(), v.end());
+    double sum = 0.0;
+    for (uint64_t x : v) sum += static_cast<double>(x);
+    auto pct = [&](double q) -> double {
+      size_t idx = static_cast<size_t>(q * static_cast<double>(v.size() - 1));
+      return static_cast<double>(v[idx]) / 1000.0;
+    };
+    std::printf(
+        "SDK_TRACE label=%s stage=%s n=%zu avg_us=%.2f p50_us=%.2f "
+        "p95_us=%.2f p99_us=%.2f\n",
+        label, stage, v.size(),
+        sum / static_cast<double>(v.size()) / 1000.0, pct(0.50),
+        pct(0.95), pct(0.99));
+  };
+  print_vec("5_cqe_to_sdk", c2s);
+  print_vec("sdk_e2e", e2e);
 }
 
 uint64_t SnSdkClient::ReplayCount() const noexcept {

@@ -89,6 +89,8 @@ DEFINE_double(attr_timeout_s, 1.0, "FUSE attribute cache timeout in seconds");
 DEFINE_double(entry_timeout_s, 1.0, "FUSE entry cache timeout in seconds");
 DEFINE_bool(keep_cache, true, "Enable FUSE keep_cache on non-direct handles");
 DEFINE_bool(direct_io, false, "Force FUSE direct_io on all opens");
+DEFINE_bool(trace_latency, false,
+            "Enable 5-stage QD=1 SDK latency breakdown tracing");
 DEFINE_uint32(notify_timeout_ms, 50, "SDK CQE wait cap for FUSE inval notify");
 DEFINE_string(root_mode, "0777", "Initial root inode POSIX permission bits");
 DEFINE_string(ready_file, "", "Optional path written atomically once ready");
@@ -486,6 +488,7 @@ int main(int argc, char** argv) {
   dcfg.lock_path.clear();  // DaemonLock already held by main()
   dcfg.client_id = effective_client_id;
   dcfg.busy_spin_us = 100;
+  dcfg.trace_latency = FLAGS_trace_latency;
 
   if (!FLAGS_mountpoint.empty()) {
     SnFuseServer::Config fcfg;

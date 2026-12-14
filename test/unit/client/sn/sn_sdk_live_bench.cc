@@ -61,6 +61,8 @@ DEFINE_uint32(obj_shards, 1024, "DAOS object shards");
 DEFINE_uint32(ec_cell_sz, 131072, "DAOS EC cell size");
 DEFINE_uint32(full_stripe_bytes, 262144, "DAOS full stripe threshold");
 DEFINE_uint32(latency_iters, 2000, "1-core QD=1 latency iterations");
+DEFINE_bool(trace_latency, false,
+            "Enable 5-stage latency breakdown capture in latency mode");
 DEFINE_uint32(num_clients, 8, "Multi-process SDK client workers for bench");
 DEFINE_uint32(ops_per_client, 8000, "4K ops per worker process");
 DEFINE_uint32(bw_ops_per_client, 512, "1M ops per worker process");
@@ -473,6 +475,7 @@ bool RunLiveLatency(const std::string& uds_path) {
   cfg.hugepage_reserve_pages = 8;
   cfg.cq_spin_us = 50;
   cfg.rpc_timeout_ms = 10000;
+  cfg.trace_latency = FLAGS_trace_latency;
 
   SnSdkClient sdk(cfg);
   if (sdk.Connect() != 0) return false;
@@ -506,6 +509,9 @@ bool RunLiveLatency(const std::string& uds_path) {
   }
 
   auto measure = [&](const char* name, uint32_t target_fd, bool is_write) {
+    if (FLAGS_trace_latency) {
+      sdk.ResetLatencyTrace();
+    }
     std::vector<uint64_t> lats;
     lats.reserve(FLAGS_latency_iters);
     const uint64_t t0 = NowNs();
@@ -540,6 +546,9 @@ bool RunLiveLatency(const std::string& uds_path) {
         "iops=%.0f huge=%d\n",
         name, FLAGS_cores, FLAGS_latency_iters, avg_us, p50_us, p99_us, iops,
         sdk.LastSegmentUsedHugePages() ? 1 : 0);
+    if (FLAGS_trace_latency) {
+      sdk.DumpLatencyTrace(name);
+    }
     return true;
   };
 
