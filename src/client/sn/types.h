@@ -144,6 +144,7 @@ struct IoTrace {
   uint64_t t0_sdk_ns{0};
   uint64_t t1_pop_ns{0};
   uint64_t t2_shard_ns{0};
+  uint64_t t_daos_submit_ns{0};
   uint64_t t3_daos_done_ns{0};
   uint64_t t4_cqe_ns{0};
   bool is_write{false};

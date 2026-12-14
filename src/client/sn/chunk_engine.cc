@@ -747,6 +747,9 @@ void ChunkEngine::Impl::StartUploadSlice(ShardState& ss, ChunkState& cs,
     uctx->idx = cs.idx;
     uctx->seq = ps.write_seq;
     uctx->block_idx = b;
+    if (ps.trace != nullptr && ps.trace->t_daos_submit_ns == 0) {
+      ps.trace->t_daos_submit_ns = SteadyNs();
+    }
     int s_rc = runtime->Transport()->SubmitPut(
         ss.shard_id, route, src_base + off, blen,
         [](void* raw, int rc, uint32_t) {
@@ -1981,6 +1984,9 @@ bool ChunkEngine::Impl::TryFastSingleSpanRead(
   fctx->trace = trace;
   const auto route = blockaccess::RouteDaosBlock(
       sp->slice_id, b_idx, b_full, cfg.daos_opts);
+  if (trace != nullptr) {
+    trace->t_daos_submit_ns = SteadyNs();
+  }
   const int grc = runtime->Transport()->SubmitGetRange(
       ss.shard_id, route, in_blk, dst, valid_len, FastReadDone, fctx);
   if (grc != 0) {
@@ -2365,6 +2371,9 @@ void ChunkEngine::Impl::ReadFromLoadedView(ShardState& ss, ChunkState& chunk,
       }
       const auto route = blockaccess::RouteDaosBlock(p.slice_id, p.block_idx,
                                                      p.block_size, cfg.daos_opts);
+      if (trace != nullptr && trace->t_daos_submit_ns == 0) {
+        trace->t_daos_submit_ns = SteadyNs();
+      }
       const int grc = runtime->Transport()->SubmitGetRange(
           shard_id, route, fetch_off, target_buf, fetch_len,
           [](void* raw, int rc, uint32_t) {

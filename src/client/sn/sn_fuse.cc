@@ -31,11 +31,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <latch>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <string>
 #include <thread>
 #include <vector>
@@ -163,6 +166,23 @@ class LibfuseNotifyBackend final : public IFuseNotifyBackend {
   std::atomic<struct fuse_session*> se_{nullptr};
 };
 
+inline uint64_t SteadyNs() {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+struct FuseLatAcc {
+  uint64_t count{0};
+  uint64_t total_ns{0};
+  uint64_t buf_ns{0};
+  uint64_t post_ns{0};
+  uint64_t engine_ns{0};
+  uint64_t daos_ns{0};
+  uint64_t reply_ns{0};
+};
+
 }  // namespace
 
 struct SnFuseServer::Impl {
@@ -182,6 +202,47 @@ struct SnFuseServer::Impl {
   std::atomic<bool> stopping{false};
   std::atomic<uint32_t> readpage_delay_us{0};
   std::mutex append_mu;
+  std::mutex trace_mu;
+  std::map<std::pair<uint8_t, uint32_t>, FuseLatAcc> trace_stats;
+
+  void RecordTrace(uint8_t op, uint32_t bytes, const IoTrace& tr) {
+    const uint64_t total =
+        (tr.t4_cqe_ns >= tr.t0_sdk_ns) ? (tr.t4_cqe_ns - tr.t0_sdk_ns) : 0;
+    const uint64_t buf =
+        (tr.t1_pop_ns >= tr.t0_sdk_ns) ? (tr.t1_pop_ns - tr.t0_sdk_ns) : 0;
+    const uint64_t post =
+        (tr.t2_shard_ns >= tr.t1_pop_ns) ? (tr.t2_shard_ns - tr.t1_pop_ns) : 0;
+    uint64_t engine = 0;
+    uint64_t daos = 0;
+    if (tr.t_daos_submit_ns >= tr.t2_shard_ns &&
+        tr.t3_daos_done_ns >= tr.t_daos_submit_ns) {
+      engine = tr.t_daos_submit_ns - tr.t2_shard_ns;
+      daos = tr.t3_daos_done_ns - tr.t_daos_submit_ns;
+    } else if (tr.t3_daos_done_ns >= tr.t2_shard_ns) {
+      engine = tr.t3_daos_done_ns - tr.t2_shard_ns;
+    }
+    const uint64_t reply =
+        (tr.t4_cqe_ns >= tr.t3_daos_done_ns && tr.t3_daos_done_ns != 0)
+            ? (tr.t4_cqe_ns - tr.t3_daos_done_ns)
+            : 0;
+    std::lock_guard<std::mutex> lk(trace_mu);
+    FuseLatAcc& acc = trace_stats[std::make_pair(op, bytes)];
+    ++acc.count;
+    acc.total_ns += total;
+    acc.buf_ns += buf;
+    acc.post_ns += post;
+    acc.engine_ns += engine;
+    acc.daos_ns += daos;
+    acc.reply_ns += reply;
+  }
+
+  void RecordFsyncTrace(uint64_t total_ns) {
+    std::lock_guard<std::mutex> lk(trace_mu);
+    FuseLatAcc& acc = trace_stats[std::make_pair(uint8_t{2}, uint32_t{0})];
+    ++acc.count;
+    acc.total_ns += total_ns;
+    acc.engine_ns += total_ns;
+  }
 
   Impl(Config c, ChunkEngine* e, IAsyncMeta* m)
       : cfg(std::move(c)), engine(e), meta(m) {
@@ -812,17 +873,38 @@ struct SnFuseServer::Impl {
     if (dly > 0) {
       std::this_thread::sleep_for(std::chrono::microseconds(dly));
     }
+    if (!self->cfg.trace_latency) {
+      auto buf = std::make_shared<std::vector<uint8_t>>(size);
+      self->engine->ReadAsync(
+          ino, static_cast<uint64_t>(off), buf->data(),
+          static_cast<uint32_t>(size), [req, buf](int rc, uint32_t bytes) {
+            if (rc != 0) {
+              ReplyErr(req, rc);
+              return;
+            }
+            ::fuse_reply_buf(req, reinterpret_cast<const char*>(buf->data()),
+                             bytes);
+          });
+      return;
+    }
+    auto tr = std::make_shared<IoTrace>();
+    tr->t0_sdk_ns = SteadyNs();
     auto buf = std::make_shared<std::vector<uint8_t>>(size);
+    const uint32_t req_sz = static_cast<uint32_t>(size);
+    tr->t1_pop_ns = SteadyNs();
     self->engine->ReadAsync(
-        ino, static_cast<uint64_t>(off), buf->data(),
-        static_cast<uint32_t>(size), [req, buf](int rc, uint32_t bytes) {
+        ino, static_cast<uint64_t>(off), buf->data(), req_sz,
+        [self, req, buf, req_sz, tr](int rc, uint32_t bytes) {
           if (rc != 0) {
             ReplyErr(req, rc);
             return;
           }
           ::fuse_reply_buf(req, reinterpret_cast<const char*>(buf->data()),
                            bytes);
-        });
+          tr->t4_cqe_ns = SteadyNs();
+          self->RecordTrace(0, req_sz, *tr);
+        },
+        tr.get());
   }
 
   static void OpWrite(fuse_req_t req, fuse_ino_t ino, const char* buf,
@@ -868,18 +950,41 @@ struct SnFuseServer::Impl {
     // Copy libfuse worker receive buffer before returning because
     // fuse_session_loop_mt reuses the thread's fbuf immediately once OpWrite
     // returns while WriteAsync runs asynchronously on CoreReactor.
+    if (!self->cfg.trace_latency) {
+      auto owned = std::make_shared<std::vector<uint8_t>>(
+          reinterpret_cast<const uint8_t*>(buf),
+          reinterpret_cast<const uint8_t*>(buf) + size);
+      self->engine->WriteAsync(
+          ino, static_cast<uint64_t>(off), owned->data(),
+          static_cast<uint32_t>(size), wf, [req, size, owned](int rc) {
+            if (rc != 0) {
+              ReplyErr(req, rc);
+              return;
+            }
+            ::fuse_reply_write(req, size);
+          });
+      return;
+    }
+    auto tr = std::make_shared<IoTrace>();
+    tr->is_write = true;
+    tr->t0_sdk_ns = SteadyNs();
     auto owned = std::make_shared<std::vector<uint8_t>>(
         reinterpret_cast<const uint8_t*>(buf),
         reinterpret_cast<const uint8_t*>(buf) + size);
+    const uint32_t req_sz = static_cast<uint32_t>(size);
+    tr->t1_pop_ns = SteadyNs();
     self->engine->WriteAsync(
-        ino, static_cast<uint64_t>(off), owned->data(),
-        static_cast<uint32_t>(size), wf, [req, size, owned](int rc) {
+        ino, static_cast<uint64_t>(off), owned->data(), req_sz, wf,
+        [self, req, size, owned, req_sz, tr](int rc) {
           if (rc != 0) {
             ReplyErr(req, rc);
             return;
           }
           ::fuse_reply_write(req, size);
-        });
+          tr->t4_cqe_ns = SteadyNs();
+          self->RecordTrace(1, req_sz, *tr);
+        },
+        tr.get());
   }
 
   static void OpFlush(fuse_req_t req, fuse_ino_t ino,
@@ -923,10 +1028,15 @@ struct SnFuseServer::Impl {
     auto* fh = reinterpret_cast<FuseHandle*>(fi != nullptr ? fi->fh : 0);
     auto seq_holder =
         std::make_shared<uint64_t>(fh != nullptr ? fh->seen_wb_err_seq : 0);
+    const uint64_t t0 = self->cfg.trace_latency ? SteadyNs() : 0;
     self->engine->FsyncAsync(
-        ino, seq_holder.get(), [req, fh, seq_holder](int rc) {
+        ino, seq_holder.get(), [self, req, fh, seq_holder, t0](int rc) {
           if (fh != nullptr) fh->seen_wb_err_seq = *seq_holder;
           ReplyErr(req, rc);
+          if (t0 != 0 && rc == 0) {
+            const uint64_t t1 = SteadyNs();
+            if (t1 >= t0) self->RecordFsyncTrace(t1 - t0);
+          }
         });
   }
 
@@ -1261,6 +1371,26 @@ void SnFuseServer::Stop() {
     impl_->loop_cfg = nullptr;
   }
   ::fuse_opt_free_args(&impl_->args);
+  if (impl_->cfg.trace_latency) {
+    std::lock_guard<std::mutex> lk(impl_->trace_mu);
+    for (const auto& kv : impl_->trace_stats) {
+      const uint8_t op = kv.first.first;
+      const uint32_t bytes = kv.first.second;
+      const FuseLatAcc& a = kv.second;
+      if (a.count == 0) continue;
+      const char* op_name = (op == 0) ? "READ" : (op == 1 ? "WRITE" : "FSYNC");
+      const double n = static_cast<double>(a.count);
+      std::fprintf(
+          stderr,
+          "FUSE_TRACE op=%s bytes=%u count=%llu total_us=%.2f buf_us=%.2f "
+          "post_us=%.2f engine_us=%.2f daos_us=%.2f reply_us=%.2f\n",
+          op_name, bytes, static_cast<unsigned long long>(a.count),
+          a.total_ns / n / 1000.0, a.buf_ns / n / 1000.0,
+          a.post_ns / n / 1000.0, a.engine_ns / n / 1000.0,
+          a.daos_ns / n / 1000.0, a.reply_ns / n / 1000.0);
+    }
+    std::fflush(stderr);
+  }
 }
 
 InodeLookupTracker* SnFuseServer::LookupTracker() noexcept {

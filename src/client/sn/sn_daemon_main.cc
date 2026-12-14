@@ -517,6 +517,7 @@ int main(int argc, char** argv) {
     fcfg.enable_keep_cache = FLAGS_keep_cache;
     fcfg.enable_direct_io = FLAGS_direct_io;
     fcfg.notify_cqe_timeout_ms = FLAGS_notify_timeout_ms;
+    fcfg.trace_latency = FLAGS_trace_latency;
     fuse = std::make_unique<SnFuseServer>(fcfg, &engine, meta);
     const int frc = fuse->Start();
     if (frc != 0) {

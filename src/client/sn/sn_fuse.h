@@ -51,6 +51,7 @@ class SnFuseServer {
     uint32_t notify_workers{2};
     uint32_t notify_cqe_timeout_ms{50};
     uint32_t notify_retry_backoff_ms{5};
+    bool trace_latency{false};
   };
 
   SnFuseServer(Config cfg, ChunkEngine* engine, IAsyncMeta* meta);
