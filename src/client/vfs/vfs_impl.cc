@@ -15,6 +15,7 @@
  */
 
 #include "client/vfs/vfs_impl.h"
+#include "client/vfs/hub/sn_data_bridge.h"
 
 #include <bthread/bthread.h>
 #include <fcntl.h>
@@ -302,6 +303,10 @@ Status VFSImpl::GetAttr(ContextSPtr ctx, Ino ino, Attr* attr) {
   if (s.ok()) {
     RewriteRootAttr(ino, attr);
     TranslateAttrToLocal(attr);
+    if (auto* sn = vfs_hub_->GetSnDataBridge();
+        sn != nullptr && attr->type == FileType::kFile) {
+      sn->MergeAttrFromInodePub(ino, attr);
+    }
   }
 
   return s;
@@ -321,19 +326,35 @@ Status VFSImpl::SetAttr(ContextSPtr ctx, Ino ino, int set, const Attr& in_attr,
   // to storage first so the MDS truncate's zero-slices shadow them. Otherwise a
   // write still buffered here could land *after* the truncate and re-expose the
   // bytes the truncate was meant to drop.
-  if (set & kSetAttrSize) {
+  int eff_set = set;
+  if (eff_set & kSetAttrSize) {
     if (!IsValidFileSize(in_attr.length)) {
       return Status::FileTooLarge("file size too large");
     }
-    Status s = handle_manager_->FlushByIno(ino);
-    if (!s.ok()) return s;
+    if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+      Status ts = sn->TruncateSync(TranslateIno(ino), in_attr.length, out_attr);
+      if (!ts.ok()) return ts;
+      eff_set &= ~kSetAttrSize;
+      if (eff_set == 0) {
+        RewriteRootAttr(ino, out_attr);
+        TranslateAttrToLocal(out_attr);
+        return Status::OK();
+      }
+    } else {
+      Status s = handle_manager_->FlushByIno(ino);
+      if (!s.ok()) return s;
+    }
   }
 
-  Status s =
-      meta_system_->SetAttr(ctx, TranslateIno(ino), set, send_attr, out_attr);
+  Status s = meta_system_->SetAttr(ctx, TranslateIno(ino), eff_set, send_attr,
+                                   out_attr);
   if (s.ok()) {
     RewriteRootAttr(ino, out_attr);
     TranslateAttrToLocal(out_attr);
+    if (auto* sn = vfs_hub_->GetSnDataBridge();
+        sn != nullptr && out_attr->type == FileType::kFile) {
+      sn->MergeAttrFromInodePub(ino, out_attr);
+    }
   }
 
   // Truncate (size change) must invalidate cached read buffers — readahead
@@ -363,6 +384,10 @@ Status VFSImpl::Fallocate(ContextSPtr ctx, Ino ino, int mode, uint64_t offset,
 
   if (!IsValidFileSize(offset + length)) {
     return Status::FileTooLarge("file size too large");
+  }
+
+  if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+    return sn->FallocateSync(TranslateIno(ino), mode, offset, length);
   }
 
   // Same ordering requirement as truncate: PUNCH_HOLE / ZERO_RANGE write zero
@@ -618,6 +643,23 @@ Status VFSImpl::Open(ContextSPtr ctx, Ino ino, int flags, uint64_t* fh,
     if (handle == nullptr) {
       return Status::Internal("NewHandle failed");
     }
+    if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+      Status os = sn->OnOpen(ino, handle->fh);
+      if (!os.ok()) {
+        meta_system_->Close(ctx, ino, handle->fh);
+        handle_manager_->ReleaseHandler(handle->fh);
+        return os;
+      }
+      if (flags & O_TRUNC) {
+        Status ts = sn->TruncateSync(ino, 0, nullptr);
+        if (!ts.ok()) {
+          sn->OnRelease(ino, handle->fh, false);
+          meta_system_->Close(ctx, ino, handle->fh);
+          handle_manager_->ReleaseHandler(handle->fh);
+          return ts;
+        }
+      }
+    }
     *fh = handle->fh;
   }
 
@@ -646,6 +688,14 @@ Status VFSImpl::Create(ContextSPtr ctx, Ino parent, const std::string& name,
     auto* handle = handle_manager_->NewHandle(gfh, ino, flags);
     if (handle == nullptr) {
       return Status::Internal("NewHandle failed");
+    }
+    if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+      Status os = sn->OnOpen(ino, handle->fh);
+      if (!os.ok()) {
+        meta_system_->Close(ctx, ino, handle->fh);
+        handle_manager_->ReleaseHandler(handle->fh);
+        return os;
+      }
     }
     *fh = handle->fh;
 
@@ -679,6 +729,21 @@ Status VFSImpl::Read(ContextSPtr ctx, Ino ino, DataBuffer* data_buffer,
 
   if (!IsValidFileSize(offset + size)) {
     return Status::FileTooLarge("file size too large");
+  }
+
+  if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+    uint64_t rsize = 0;
+    char* rbuf = size > 0 ? new char[size] : nullptr;
+    s = sn->ReadSync(ino, offset, size, rbuf, &rsize);
+    if (s.ok() && rsize > 0) {
+      data_buffer->RawIOBuffer()->AppendUserData(
+          rbuf, rsize, [](void* p) { delete[] static_cast<char*>(p); });
+    } else {
+      delete[] rbuf;
+    }
+    *out_rsize = rsize;
+    SpanScope::SetStatus(span, s);
+    return s;
   }
 
   if (handle->resources.reader == nullptr) {
@@ -722,6 +787,18 @@ Status VFSImpl::Write(ContextSPtr ctx, Ino ino, const char* buf, uint64_t size,
   auto span =
       trace_manager_.StartChildSpan("VFSImpl::Write", ctx->GetTraceSpan());
 
+  if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+    if ((handle->flags & O_ACCMODE) == O_RDONLY) {
+      return Status::BadFd(fmt::format("read-only fh:{}", fh));
+    }
+    if (!IsValidFileSize(offset + size)) {
+      return Status::FileTooLarge("file size too large");
+    }
+    s = sn->WriteSync(ino, offset, buf, size, handle->flags, out_wsize);
+    SpanScope::SetStatus(span, s);
+    return s;
+  }
+
   if (handle->resources.writer == nullptr) {
     LOG(ERROR) << "writer is null (read-only fh), ino: " << ino
                << ", fh: " << fh;
@@ -761,6 +838,12 @@ Status VFSImpl::Flush(ContextSPtr ctx, Ino ino, uint64_t fh) {
   VFS_CHECK_HANDLE(handle.get(), ino, fh);
 
   if ((handle->flags & O_ACCMODE) == O_RDONLY) return Status::OK();
+
+  if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+    s = sn->FsyncSync(ino, fh);
+    if (!s.ok()) return s;
+    return meta_system_->Flush(ctx, ino, fh);
+  }
 
   // O_RDONLY fh has no writer — nothing to flush at the data layer.
   if (handle->resources.writer != nullptr) {
@@ -815,6 +898,15 @@ Status VFSImpl::Release(ContextSPtr ctx, Ino ino, uint64_t fh) {
   // must only remove the fh identity. The stop/dump path owns the remaining
   // metadata state; calling meta Close here could race with meta teardown or
   // erase state needed by hot-upgrade dump.
+  if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+    const bool writable = (handle->flags & O_ACCMODE) != O_RDONLY;
+    Status flush_status = sn->OnRelease(ino, fh, writable);
+    Status close_status = meta_system_->Close(ctx, ino, fh);
+    ctx->AddLatencyTrace("meta", duration.ElapsedUs(true));
+    handle_manager_->ReleaseHandler(fh);
+    return !flush_status.ok() ? flush_status : close_status;
+  }
+
   const bool resources_detached = (handle->resources.reader == nullptr &&
                                    handle->resources.writer == nullptr);
 
@@ -851,6 +943,17 @@ Status VFSImpl::Release(ContextSPtr ctx, Ino ino, uint64_t fh) {
 Status VFSImpl::Fsync(ContextSPtr ctx, Ino ino, int datasync, uint64_t fh) {
   auto handle = handle_manager_->FindHandlerGuard(fh);
   VFS_CHECK_HANDLE(handle.get(), ino, fh);
+
+  if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+    if ((handle->flags & O_ACCMODE) != O_RDONLY) {
+      Status s = sn->FsyncSync(ino, fh);
+      if (!s.ok()) return s;
+    }
+    if (datasync == 0) {
+      return meta_system_->Flush(ctx, ino, fh);
+    }
+    return Status::OK();
+  }
 
   if (handle->resources.writer != nullptr) {
     Status s = handle->resources.writer->Flush();

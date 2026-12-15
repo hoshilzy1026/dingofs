@@ -51,6 +51,8 @@ class WritePressureController;
 class MaintenanceManager;
 class ReaderRegistry;
 
+class SnDataBridge;
+
 class VFSHub {
  public:
   VFSHub() = default;
@@ -118,6 +120,8 @@ class VFSHub {
   virtual blockaccess::BlockAccessOptions GetBlockAccesserOptions() = 0;
 
   virtual UidGidMapper* GetUidGidMapper() = 0;
+
+  virtual SnDataBridge* GetSnDataBridge() { return nullptr; }
 };
 
 class VFSHubImpl : public VFSHub {
@@ -252,6 +256,8 @@ class VFSHubImpl : public VFSHub {
     return blockaccess_options_;
   }
 
+  SnDataBridge* GetSnDataBridge() override { return sn_data_bridge_.get(); }
+
   UidGidMapper* GetUidGidMapper() override {
     CHECK_NOTNULL(uid_gid_mapper_);
     return uid_gid_mapper_.get();
@@ -342,6 +348,7 @@ class VFSHubImpl : public VFSHub {
   std::unique_ptr<WarmupManager> warmup_manager_;
   std::unique_ptr<utils::LogCleanManager> logclean_manager_;
   // Owns its own /etc passwd/group inotify watch internally (see Init).
+  std::unique_ptr<SnDataBridge> sn_data_bridge_;
   std::unique_ptr<UidGidMapper> uid_gid_mapper_;
 };
 

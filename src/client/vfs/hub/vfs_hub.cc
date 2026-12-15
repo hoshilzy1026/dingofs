@@ -16,6 +16,8 @@
 
 #include "client/vfs/hub/vfs_hub.h"
 
+#include "client/vfs/hub/sn_data_bridge.h"
+
 #include <fmt/format.h>
 #include <glog/logging.h>
 
@@ -149,6 +151,10 @@ VFSHubImpl::~VFSHubImpl() {
 
   if (warmup_manager_ != nullptr) {
     warmup_manager_.reset();
+  }
+
+  if (sn_data_bridge_ != nullptr) {
+    sn_data_bridge_.reset();
   }
 
   if (prefetch_manager_ != nullptr) {
@@ -316,6 +322,32 @@ Status VFSHubImpl::Start(bool skip_mount) {
     // 2) Throttle options are backend-agnostic.
     blockaccess::FillThrottleOptionsFromGFlags(
         &blockaccess_options_.throttle_options);
+
+    if (FLAGS_vfs_use_sn_engine &&
+        fs_info_.storage_info.store_type == StoreType::kDaos) {
+      reader_registry_ = std::make_unique<ReaderRegistry>();
+
+      handle_manager_ = std::make_unique<HandleManager>(this);
+      CHECK(handle_manager_ != nullptr) << "handle manager is nullptr.";
+      DINGOFS_RETURN_NOT_OK(handle_manager_->Start());
+
+      file_suffix_watcher_ =
+          std::make_unique<FileSuffixWatcher>(FLAGS_vfs_data_writeback_suffix);
+
+      sn_data_bridge_ = std::make_unique<SnDataBridge>();
+      DINGOFS_RETURN_NOT_OK(sn_data_bridge_->Start(
+          fs_info_, blockaccess_options_.daos_options, meta_wrapper_.get(),
+          vfs_conf_.metasystem_type));
+
+      logclean_manager_ =
+          std::make_unique<utils::LogCleanManager>(::FLAGS_log_dir);
+      CHECK(logclean_manager_ != nullptr) << "log clean manager is nullptr.";
+      DINGOFS_RETURN_NOT_OK(logclean_manager_->Start());
+
+      ExposeDingoVersion();
+      started_.store(true, std::memory_order_relaxed);
+      return Status::OK();
+    }
 
     block_accesser_ = blockaccess::NewPrefixBlockAccesser(fs_info_.name,
                                                           blockaccess_options_);
@@ -638,6 +670,10 @@ Status VFSHubImpl::Stop(bool skip_unmount) {
 
   if (prefetch_manager_ != nullptr) {
     prefetch_manager_->Stop();
+  }
+
+  if (sn_data_bridge_ != nullptr) {
+    sn_data_bridge_->Stop();
   }
 
   // Drain MetaSystem tasks before shutting down BlockStore. Unlink cleanup

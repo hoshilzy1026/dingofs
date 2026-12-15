@@ -72,6 +72,8 @@ DEFINE_uint32(vfs_memory_fs_daos_rd_fac, 1,
               "DAOS redundancy factor for MemoryMetaSystem");
 DEFINE_uint32(vfs_memory_fs_daos_rd_lvl, 2,
               "DAOS redundancy level for MemoryMetaSystem");
+DEFINE_uint64(vfs_memory_fs_daos_full_stripe_bytes, 0,
+              "DAOS full stripe threshold bytes for MemoryMetaSystem (0 = auto)");
 
 static const uint32_t kFsID = 10000;
 static const uint64_t kRootIno = 1;
@@ -316,6 +318,9 @@ static pb::mds::FsInfo GenFsInfo() {
                          : FLAGS_vfs_memory_fs_daos_container;
     opts.exclusive_container = true;
     opts.ec_cell_sz = 0;
+    if (FLAGS_vfs_memory_fs_daos_full_stripe_bytes > 0) {
+      opts.full_stripe_bytes = static_cast<uint32_t>(FLAGS_vfs_memory_fs_daos_full_stripe_bytes);
+    }
     opts.obj_shards = FLAGS_vfs_memory_fs_daos_shards;
     opts.dkey_buckets = FLAGS_vfs_memory_fs_daos_buckets;
     opts.rp_oclass = FLAGS_vfs_memory_fs_daos_rp_oclass;
@@ -873,6 +878,7 @@ Status MemoryMetaSystem::SetAttr(ContextSPtr ctx, Ino ino, int set,
   if (set & kSetAttrSize) {
     // todo: Truncate data
     inode.set_length(attr.length);
+    update_fields.push_back("length");
   }
 
   UpdateInode(inode, update_fields);

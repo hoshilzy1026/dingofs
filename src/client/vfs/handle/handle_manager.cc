@@ -30,6 +30,7 @@
 #include "client/vfs/data/writer/file_writer.h"
 #include "client/vfs/data/writer_table.h"
 #include "client/vfs/hub/vfs_hub.h"
+#include "client/vfs/hub/sn_data_bridge.h"
 #include "client/vfs/vfs_fh.h"
 #include "common/const.h"
 #include "common/sync_point.h"
@@ -179,6 +180,18 @@ Handle* HandleManager::NewHandle(uint64_t fh, Ino ino, int flags) {
   handle->ino = ino;
   handle->flags = flags;
 
+  if (vfs_hub_->GetSnDataBridge() != nullptr) {
+    handle->resources.reader = nullptr;
+    handle->resources.writer = nullptr;
+    if (!AddHandle(handle)) {
+      LOG(ERROR) << fmt::format(
+          "NewHandle(SN): AddHandle failed, fh={}, ino={}", fh, ino);
+      delete handle;
+      return nullptr;
+    }
+    return handle;
+  }
+
   // Reader is always per-fh. Creation registers nothing: periodic
   // maintenance discovers readers through ReaderRegistry snapshots.
   handle->resources.reader = new FileReader(vfs_hub_, fh, ino);
@@ -237,6 +250,10 @@ HandleGuard HandleManager::FindHandlerForRelease(uint64_t fh) {
 }
 
 Status HandleManager::FlushByIno(Ino ino) {
+  if (auto* sn = vfs_hub_->GetSnDataBridge(); sn != nullptr) {
+    return sn->FsyncSync(ino);
+  }
+
   // O(1) hash lookup via WriterTable.
   auto* writer = vfs_hub_->GetWriterTable()->PeekWriter(ino);
   if (writer == nullptr) {

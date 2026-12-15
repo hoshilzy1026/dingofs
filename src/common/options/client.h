@@ -150,6 +150,15 @@ DECLARE_uint32(vfs_direct_io_max_retries);
 DECLARE_bool(vfs_block_store_access_log_enable);
 DECLARE_int64(vfs_block_store_access_log_threshold_us);
 
+// Shared-Nothing data-plane bridge
+DECLARE_bool(vfs_use_sn_engine);
+DECLARE_uint32(vfs_sn_cores);
+DECLARE_int32(vfs_sn_base_cpu);
+DECLARE_bool(vfs_sn_poll_mode);
+DECLARE_bool(vfs_sn_power_save);
+DECLARE_uint32(vfs_sn_direct_write_threshold);
+DECLARE_uint32(vfs_sn_max_buffered_slice_bytes);
+
 }  // namespace client
 }  // namespace dingofs
 

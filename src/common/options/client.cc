@@ -315,6 +315,15 @@ DEFINE_bool(vfs_block_store_access_log_enable, false,
             "enable block store access log");
 DEFINE_int64(vfs_block_store_access_log_threshold_us, 10 * 1000,
              "block store access log threshold");
+
+// Shared-Nothing data-plane bridge
+DEFINE_bool(vfs_use_sn_engine, false, "use Shared-Nothing ChunkEngine for VFS data plane");
+DEFINE_uint32(vfs_sn_cores, 16, "number of Shared-Nothing CoreReactor shards");
+DEFINE_int32(vfs_sn_base_cpu, -1, "starting CPU for SN shards (-1 = unpinned)");
+DEFINE_bool(vfs_sn_poll_mode, false, "use polling mode for SN DAOS EQs");
+DEFINE_bool(vfs_sn_power_save, false, "use power-save poll timeout on SN DAOS EQs");
+DEFINE_uint32(vfs_sn_direct_write_threshold, 262144, "SN direct write threshold in bytes");
+DEFINE_uint32(vfs_sn_max_buffered_slice_bytes, 1048576, "SN max buffered slice bytes");
 DEFINE_validator(vfs_block_store_access_log_threshold_us, brpc::PassValidate);
 
 }  // namespace client

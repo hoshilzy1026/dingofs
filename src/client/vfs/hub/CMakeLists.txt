@@ -14,6 +14,7 @@
 
 add_library(vfs_hub
     vfs_hub.cc
+    sn_data_bridge.cc
 )
 
 target_link_libraries(vfs_hub
@@ -27,5 +28,6 @@ target_link_libraries(vfs_hub
     client_options
     block_accesser
     dingofs_trace
+    dingofs_sn_core
     absl::str_format
 )
