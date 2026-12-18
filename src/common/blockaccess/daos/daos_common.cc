@@ -461,11 +461,18 @@ DaosKeyRoute RoutePackedAkey(uint64_t akey_u64, uint32_t block_size,
   const bool has_ec = !opts.ec_oclass.empty() && opts.full_stripe_bytes > 0;
   const bool use_ec =
       has_ec && has_intrinsic_size && (block_size >= opts.full_stripe_bytes);
+  // < 64 KiB: bucketed dkey ([1..nbuckets]) + akey = packed block id.
+  // >= 64 KiB: independent dkey ((1ULL<<63)|akey_u64, disjoint from buckets) + akey = 1.
+  const bool use_indep_dkey = has_intrinsic_size && (block_size >= 65536U);
+  const uint64_t dkey_u64 = use_indep_dkey
+                                ? ((1ULL << 63) | akey_u64)
+                                : (static_cast<uint64_t>(b_idx) + 1);
+  const uint64_t final_akey_u64 = use_indep_dkey ? 1ULL : akey_u64;
   return DaosKeyRoute{
       .shard_index = s_idx,
       .bucket_index = b_idx,
-      .dkey_u64 = static_cast<uint64_t>(b_idx) + 1,
-      .akey_u64 = akey_u64,
+      .dkey_u64 = dkey_u64,
+      .akey_u64 = final_akey_u64,
       .use_ec = use_ec,
       .block_size = block_size,
       .has_intrinsic_size = has_intrinsic_size,

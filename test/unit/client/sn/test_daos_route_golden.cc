@@ -73,10 +73,17 @@ TEST(DaosRouteGoldenTest, ZeroAllocRouteMatchesStringRouteKey) {
     EXPECT_EQ(r_fast.use_ec, c.expect_ec);
     EXPECT_EQ(r_fast.block_size, c.block_size);
     EXPECT_TRUE(r_fast.has_intrinsic_size);
-    EXPECT_EQ((r_fast.akey_u64 >> 63) != 0, c.expect_overflow);
     EXPECT_LT(r_fast.shard_index, opts.obj_shards);
     EXPECT_LT(r_fast.bucket_index, opts.dkey_buckets);
-    EXPECT_EQ(r_fast.dkey_u64, r_fast.bucket_index + 1);
+    if (c.block_size >= 65536U) {
+      // >= 64 KiB: independent dkey with high bit set (disjoint from [1..nbuckets]) + akey = 1
+      EXPECT_EQ((r_fast.dkey_u64 >> 63), 1ULL);
+      EXPECT_EQ(r_fast.akey_u64, 1ULL);
+    } else {
+      // < 64 KiB: bucketed dkey ([1..nbuckets]) + packed akey
+      EXPECT_EQ((r_fast.akey_u64 >> 63) != 0, c.expect_overflow);
+      EXPECT_EQ(r_fast.dkey_u64, r_fast.bucket_index + 1);
+    }
   }
 }
 
@@ -86,18 +93,20 @@ TEST(DaosRouteGoldenTest, InlinePackingAndMurmurLayoutV1Contract) {
   std::string err;
   ASSERT_TRUE(NormalizeAndValidateDaosLayout(&opts, &err)) << err;
 
-  // Inline akey format: [0][43-bit slice_id][20-bit block_index]
+  // Inline packed id format: [0][43-bit slice_id][20-bit block_index]
+  const uint64_t expected_packed = (123456789ULL << 20) | 3ULL;
+  // 4 MiB (>= 64 KiB & >= 256 KiB): independent dkey + akey=1 + EC
   const DaosKeyRoute r1 = RouteDaosBlock(123456789ULL, 3U, 4194304U, opts);
-  EXPECT_EQ(r1.akey_u64, (123456789ULL << 20) | 3ULL);
+  EXPECT_EQ(r1.dkey_u64, (1ULL << 63) | expected_packed);
+  EXPECT_EQ(r1.akey_u64, 1ULL);
   EXPECT_TRUE(r1.use_ec);
 
-  // Pure function of physical block_size (P0-5): identical slice_id/idx with
-  // 4K vs 256K routes to identical shard/bucket/akey, differing ONLY in use_ec.
+  // 4 KiB (< 64 KiB): same shard/bucket, bucketed dkey + packed akey + RP
   const DaosKeyRoute r_rp = RouteDaosBlock(123456789ULL, 3U, 4096U, opts);
   EXPECT_EQ(r_rp.shard_index, r1.shard_index);
   EXPECT_EQ(r_rp.bucket_index, r1.bucket_index);
-  EXPECT_EQ(r_rp.dkey_u64, r1.dkey_u64);
-  EXPECT_EQ(r_rp.akey_u64, r1.akey_u64);
+  EXPECT_EQ(r_rp.dkey_u64, r_rp.bucket_index + 1);
+  EXPECT_EQ(r_rp.akey_u64, expected_packed);
   EXPECT_FALSE(r_rp.use_ec);
 
   // Repeatability across invocations.

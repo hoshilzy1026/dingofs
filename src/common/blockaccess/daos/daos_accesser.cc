@@ -1267,6 +1267,7 @@ struct DaosAccesser::Impl {
     // Scheme 2 (Sharded Obj)
     daos_key_t dkey{};
     daos_key_t akey{};
+    uint64_t dkey_u64{0};
     uint64_t akey_u64{0};
     daos_recx_t recx{};
     daos_iod_t obj_iod{};
@@ -1322,6 +1323,7 @@ struct DaosAccesser::Impl {
       retry_at_ns = 0;
       key_len = 0;
       key_ptr = key_inline;
+      dkey_u64 = 0;
       akey_u64 = 0;
       if (!key_overflow.empty()) key_overflow.clear();
       if (!sgl_buf.extra_iovs.empty()) sgl_buf.extra_iovs.clear();
@@ -1482,16 +1484,16 @@ struct DaosAccesser::Impl {
 
   void BindShardedKeys(std::string_view piece_key, uint64_t fallback_size,
                        daos_handle_t* out_oh, daos_key_t* out_dkey,
-                       daos_key_t* out_akey, uint64_t* out_akey_u64) const {
+                       daos_key_t* out_akey, uint64_t* out_dkey_u64,
+                       uint64_t* out_akey_u64) const {
     if (use_fs_layout) {
       const DaosKeyRoute route =
           RouteDaosBlockKey(piece_key, fallback_size, options);
       const bool use_ec = has_ec_table && route.use_ec;
       *out_oh =
           use_ec ? ec_shard_ohs[route.shard_index] : shard_ohs[route.shard_index];
-      d_iov_set(out_dkey,
-                const_cast<uint64_t*>(&bucket_dkey_ids[route.bucket_index]),
-                sizeof(uint64_t));
+      *out_dkey_u64 = route.dkey_u64;
+      d_iov_set(out_dkey, out_dkey_u64, sizeof(uint64_t));
       if (otype == DAOS_OT_MULTI_UINT64) {
         *out_akey_u64 = route.akey_u64;
         d_iov_set(out_akey, out_akey_u64, sizeof(uint64_t));
@@ -2169,12 +2171,13 @@ Status DaosAccesser::Impl::Put(const std::string& key,
       const std::string piece_key = PieceKey(key, piece);
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
+      uint64_t dkey_u64 = 0;
       uint64_t akey_u64 = 0;
       uint64_t seen_gen = 0;
       {
         std::shared_lock<std::shared_mutex> slock(shard_mu);
         seen_gen = reconnect_gen.load(std::memory_order_relaxed);
-        BindShardedKeys(piece_key, size, &oh, &dkey, &akey, &akey_u64);
+        BindShardedKeys(piece_key, size, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
         daos_recx_t recx{0, n};
         daos_iod_t iod{};
         iod.iod_name = akey;
@@ -2235,6 +2238,7 @@ Status DaosAccesser::Impl::Get(const std::string& key, std::string* data) {
       const std::string piece_key = PieceKey(key, piece);
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
+      uint64_t dkey_u64 = 0;
       uint64_t akey_u64 = 0;
       uint64_t seen_gen = 0;
       uint64_t size = 0;
@@ -2242,7 +2246,7 @@ Status DaosAccesser::Impl::Get(const std::string& key, std::string* data) {
       {
         std::shared_lock<std::shared_mutex> slock(shard_mu);
         seen_gen = reconnect_gen.load(std::memory_order_relaxed);
-        BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &akey_u64);
+        BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
         if (iod_type == DaosIodType::kArray) {
           daos_recx_t max_recx{};
           rc = daos_obj_query_key(oh, DAOS_TX_NONE,
@@ -2289,7 +2293,7 @@ Status DaosAccesser::Impl::Get(const std::string& key, std::string* data) {
       {
         std::shared_lock<std::shared_mutex> slock(shard_mu);
         seen_gen = reconnect_gen.load(std::memory_order_relaxed);
-        BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &akey_u64);
+        BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
         iod.iod_name = akey;
         iod.iod_nr = 1;
         if (iod_type == DaosIodType::kArray) {
@@ -2384,10 +2388,11 @@ Status DaosAccesser::Impl::Range(const std::string& key, off_t offset,
       const std::string piece_key = PieceKey(key, piece);
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
+      uint64_t dkey_u64 = 0;
       uint64_t akey_u64 = 0;
       std::shared_lock<std::shared_mutex> slock(shard_mu);
       const uint64_t seen_gen = reconnect_gen.load(std::memory_order_relaxed);
-      BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &akey_u64);
+      BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
       if (iod_type == DaosIodType::kArray) {
         daos_recx_t recx{local_off, n};
         daos_iod_t iod{};
@@ -2521,12 +2526,13 @@ Status DaosAccesser::Impl::Delete(const std::string& key) {
       const std::string piece_key = PieceKey(key, piece);
       daos_handle_t oh = DAOS_HDL_INVAL;
       daos_key_t dkey{}, akey{};
+      uint64_t dkey_u64 = 0;
       uint64_t akey_u64 = 0;
       uint64_t seen_gen = 0;
       {
         std::shared_lock<std::shared_mutex> slock(shard_mu);
         seen_gen = reconnect_gen.load(std::memory_order_relaxed);
-        BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &akey_u64);
+        BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
         if (dkey_mode == DaosDkeyMode::kIndependent) {
           rc = daos_obj_punch_dkeys(oh, DAOS_TX_NONE, 0, 1, &dkey, nullptr);
         } else {
@@ -2569,8 +2575,9 @@ bool DaosAccesser::Impl::BlockExist(const std::string& key) {
     std::shared_lock<std::shared_mutex> slock(shard_mu);
     daos_handle_t oh = DAOS_HDL_INVAL;
     daos_key_t dkey{}, akey{};
+    uint64_t dkey_u64 = 0;
     uint64_t akey_u64 = 0;
-    BindShardedKeys(key, 0, &oh, &dkey, &akey, &akey_u64);
+    BindShardedKeys(key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
     if (iod_type == DaosIodType::kArray) {
       daos_recx_t recx{};
       int rc = daos_obj_query_key(oh, DAOS_TX_NONE,
@@ -2869,7 +2876,7 @@ void DaosAccesser::Impl::StartOpOnReactor(Queue* queue, Op* op) {
     slock = std::shared_lock<std::shared_mutex>(shard_mu);
     op->seen_gen = reconnect_gen.load(std::memory_order_relaxed);
     BindShardedKeys(op->KeyView(), op->known_block_size, &op->oh, &op->dkey,
-                    &op->akey, &op->akey_u64);
+                    &op->akey, &op->dkey_u64, &op->akey_u64);
     if (op->kind == OpKind::kPut) {
       const daos_size_t len =
           op->fanout ? op->slice_len : op->put->payload.Size();
