@@ -249,13 +249,18 @@ struct alignas(64) InodePub {
 
  private:
   uint64_t AcquireWriteSeq() const noexcept {
-    uint64_t s = seq_.load(std::memory_order_relaxed);
-    while ((s & 1ULL) != 0 ||
-           !seq_.compare_exchange_weak(s, s + 1, std::memory_order_acquire,
-                                       std::memory_order_relaxed)) {
+    for (;;) {
+      uint64_t s = seq_.load(std::memory_order_relaxed);
+      if ((s & 1ULL) != 0) {
+        blockcache::CpuRelax();
+        continue;
+      }
+      if (seq_.compare_exchange_weak(s, s + 1, std::memory_order_acquire,
+                                     std::memory_order_relaxed)) {
+        return s;
+      }
       blockcache::CpuRelax();
     }
-    return s;
   }
 
   void ReleaseWriteSeq(uint64_t old_even_s) const noexcept {
