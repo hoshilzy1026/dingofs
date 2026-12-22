@@ -113,6 +113,9 @@ DECLARE_uint32(mds_store_operation_batch_size);
 
 DECLARE_int32(mds_storage_dingodb_replica_num);
 
+// DAOS default pool when CreateFs omits daos_info.pool
+DECLARE_string(mds_daos_default_pool);
+
 }  // namespace mds
 }  // namespace dingofs
 

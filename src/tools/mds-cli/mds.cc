@@ -121,35 +121,42 @@ CreateFsResponse MDSClient::CreateFs(const std::string& fs_name,
   const auto& rados_info = params.rados_info;
   const auto& local_file_info = params.local_file_info;
   const auto& daos_info = params.daos_info;
+  const std::string lower_fs_type =
+      ::dingofs::Helper::ToLowerCase(params.fs_type);
+  const bool is_daos =
+      (lower_fs_type == "daos") ||
+      (lower_fs_type.empty() && !daos_info.pool.empty());
 
-  if (!s3_info.endpoint.empty()) {
-    if (s3_info.ak.empty() || s3_info.sk.empty() ||
+  if (lower_fs_type == "s3" ||
+      (lower_fs_type.empty() && !s3_info.endpoint.empty())) {
+    if (s3_info.endpoint.empty() || s3_info.ak.empty() || s3_info.sk.empty() ||
         s3_info.bucket_name.empty()) {
       LOG(ERROR) << "s3 info is empty.\n";
       return response;
     }
 
-  } else if (!rados_info.mon_host.empty()) {
-    if (rados_info.user_name.empty() || rados_info.key.empty() ||
-        rados_info.pool_name.empty() || rados_info.cluster_name.empty()) {
+  } else if (lower_fs_type == "rados" ||
+             (lower_fs_type.empty() && !rados_info.mon_host.empty())) {
+    if (rados_info.mon_host.empty() || rados_info.user_name.empty() ||
+        rados_info.key.empty() || rados_info.pool_name.empty() ||
+        rados_info.cluster_name.empty()) {
       LOG(ERROR) << "rados info is empty.\n";
       return response;
     }
 
-  } else if (!daos_info.pool.empty()) {
-    if (!daos_info.exclusive_container && daos_info.container.empty()) {
-      LOG(ERROR) << "daos container must be set when exclusive_container=false.\n";
-      return response;
-    }
+  } else if (is_daos) {
+    // 1 FS = 1 unlabeled UUID container; pool defaults to MDS
+    // mds_daos_default_pool when omitted on CLI.
 
-  } else if (!local_file_info.path.empty()) {
+  } else if (lower_fs_type == "local" || lower_fs_type == "localfile" ||
+             (lower_fs_type.empty() && !local_file_info.path.empty())) {
     if (local_file_info.path.empty()) {
       LOG(ERROR) << "local file info is empty.\n";
       return response;
     }
 
   } else {
-    LOG(ERROR) << "s3/rados/daos/local storage info is empty.\n";
+    LOG(ERROR) << "s3/rados/daos/local storage info is empty (use --fs_type=daos).\n";
     return response;
   }
 
@@ -202,13 +209,12 @@ CreateFsResponse MDSClient::CreateFs(const std::string& fs_name,
     mut_rados_info->set_pool_name(rados_info.pool_name);
     mut_rados_info->set_cluster_name(rados_info.cluster_name);
 
-  } else if (!daos_info.pool.empty()) {
+  } else if (is_daos) {
     request.set_fs_type(pb::mds::FsType::DAOS);
     auto* mut_daos = request.mutable_fs_extra()->mutable_daos_info();
     mut_daos->set_sys_name(daos_info.sys_name);
     mut_daos->set_pool(daos_info.pool);
-    mut_daos->set_container(daos_info.container);
-    mut_daos->set_exclusive_container(daos_info.exclusive_container);
+    mut_daos->set_exclusive_container(true);
     mut_daos->set_layout_version(daos_info.layout_version);
     mut_daos->set_otype(daos_info.otype);
     mut_daos->set_obj_shards(daos_info.obj_shards);
@@ -2549,6 +2555,7 @@ bool MdsCommandRunner::Run(const Options& options, const std::string& mds_addr,
 
   } else if (cmd == ::dingofs::Helper::ToLowerCase("CreateFs")) {
     dingofs::mds::client::MDSClient::CreateFsParams params;
+    params.fs_type = options.fs_type;
     params.partition_type = options.fs_partition_type;
     params.chunk_size = options.chunk_size;
     params.block_size = options.block_size;

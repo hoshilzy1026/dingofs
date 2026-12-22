@@ -17,6 +17,7 @@
 #include <functional>
 #include <string>
 
+#include "common/options/mds.h"
 #include "dingofs/error.pb.h"
 #include "dingofs/mds.pb.h"
 #include "mds/common/codec.h"
@@ -134,38 +135,34 @@ TEST_F(DaosControlPlaneTest, CreateFsValidatesDaosParametersBeforeProvisioning) 
   };
 
   FsInfoEntry out;
+  const std::string saved_default_pool = FLAGS_mds_daos_default_pool;
+  struct RestoreDefaultPool {
+    std::string val;
+    ~RestoreDefaultPool() { FLAGS_mds_daos_default_pool = val; }
+  } restore_pool{saved_default_pool};
 
-  // Missing daos_info
+  // Empty pool & pool_uuid when mds_daos_default_pool is unset
   {
+    FLAGS_mds_daos_default_pool.clear();
     auto p = make_base_param();
     Status st = fs_set_->CreateFs(p, out);
     EXPECT_EQ(st.error_code(), pb::error::EILLEGAL_PARAMTETER);
   }
+  FLAGS_mds_daos_default_pool = saved_default_pool;
 
-  // Empty pool & pool_uuid
-  {
-    auto p = make_base_param();
-    p.fs_extra.mutable_daos_info()->set_container("c1");
-    Status st = fs_set_->CreateFs(p, out);
-    EXPECT_EQ(st.error_code(), pb::error::EILLEGAL_PARAMTETER);
-  }
-
-  // Regression: exclusive_container=false with empty container MUST be rejected
-  // (never silently converted into an exclusive container).
+  // Shared container mode (exclusive_container=false) MUST be rejected.
   {
     auto p = make_base_param();
     auto* d = p.fs_extra.mutable_daos_info();
-    d->set_pool("tank");
     d->set_exclusive_container(false);
     Status st = fs_set_->CreateFs(p, out);
     EXPECT_EQ(st.error_code(), pb::error::EILLEGAL_PARAMTETER);
   }
 
-  // Invalid non-power-of-two obj_shards
+  // Invalid non-power-of-two obj_shards (even when relying on default pool)
   {
     auto p = make_base_param();
     auto* d = p.fs_extra.mutable_daos_info();
-    d->set_pool("tank");
     d->set_obj_shards(100);
     Status st = fs_set_->CreateFs(p, out);
     EXPECT_EQ(st.error_code(), pb::error::EILLEGAL_PARAMTETER);

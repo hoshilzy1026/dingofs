@@ -313,9 +313,6 @@ static pb::mds::FsInfo GenFsInfo() {
     opts.fs_name = FLAGS_vfs_memory_fs_name;
     opts.sys = FLAGS_vfs_memory_fs_daos_sys;
     opts.pool = FLAGS_vfs_memory_fs_daos_pool;
-    opts.container = FLAGS_vfs_memory_fs_daos_container.empty()
-                         ? ("dingofs_mem_" + FLAGS_vfs_memory_fs_name)
-                         : FLAGS_vfs_memory_fs_daos_container;
     opts.exclusive_container = true;
     opts.ec_cell_sz = 0;
     if (FLAGS_vfs_memory_fs_daos_full_stripe_bytes > 0) {

@@ -91,6 +91,9 @@ DEFINE_validator(mds_filesystem_hash_mds_num_default, brpc::PassValidate);
 DEFINE_uint32(mds_filesystem_recycle_time_hour, 1, "Filesystem recycle time hour.");
 DEFINE_validator(mds_filesystem_recycle_time_hour, brpc::PassValidate);
 
+DEFINE_string(mds_daos_default_pool, "dingofs",
+              "Default DAOS pool label or UUID used by CreateFs when daos_info.pool is omitted.");
+
 DEFINE_uint32(mds_transfer_max_slice_num, 8096, "Max slice num for transfer.");
 DEFINE_validator(mds_transfer_max_slice_num, brpc::PassValidate);
 
@@ -4471,25 +4474,26 @@ static Status ValidateCreateFsParam(const FileSystemSet::CreateFsParam& param) {
   }
 
   if (param.fs_type == pb::mds::FsType::DAOS) {
-    if (!param.fs_extra.has_daos_info()) {
-      return Status(pb::error::EILLEGAL_PARAMTETER, "daos_info is missing");
-    }
-    const auto& d = param.fs_extra.daos_info();
-    if (d.pool().empty() && d.pool_uuid().empty()) {
-      return Status(pb::error::EILLEGAL_PARAMTETER, "daos pool is empty");
+    const pb::mds::DaosInfo empty_daos_info;
+    const auto& d = param.fs_extra.has_daos_info() ? param.fs_extra.daos_info()
+                                                   : empty_daos_info;
+    const std::string effective_pool =
+        !d.pool().empty() ? d.pool() : FLAGS_mds_daos_default_pool;
+    if (effective_pool.empty() && d.pool_uuid().empty()) {
+      return Status(pb::error::EILLEGAL_PARAMTETER,
+                    "daos pool is empty and mds_daos_default_pool is unset");
     }
     const bool exclusive =
         d.has_exclusive_container() ? d.exclusive_container() : true;
-    if (!exclusive && d.container().empty() && d.container_uuid().empty()) {
-      return Status(pb::error::EILLEGAL_PARAMTETER,
-                    "daos container must be specified when exclusive_container=false");
+    if (!exclusive) {
+      return Status(
+          pb::error::EILLEGAL_PARAMTETER,
+          "shared DAOS container mode (exclusive_container=false) is not supported");
     }
     blockaccess::DaosOptions check_opts;
-    check_opts.pool = d.pool();
+    check_opts.pool = effective_pool;
     check_opts.pool_uuid = d.pool_uuid();
-    check_opts.container = d.container();
-    check_opts.container_uuid = d.container_uuid();
-    check_opts.exclusive_container = exclusive;
+    check_opts.exclusive_container = true;
     check_opts.layout_version = d.layout_version();
     check_opts.otype = d.otype();
     check_opts.obj_shards = d.obj_shards();
@@ -4602,17 +4606,20 @@ Status FileSystemSet::CreateFs(const CreateFsParam& param, FsInfoEntry& fs_info)
 
   CreateFsParam effective_param = param;
   if (effective_param.fs_type == pb::mds::FsType::DAOS) {
-    const auto& d = effective_param.fs_extra.daos_info();
+    const pb::mds::DaosInfo empty_daos_info;
+    const auto& d = effective_param.fs_extra.has_daos_info()
+                        ? effective_param.fs_extra.daos_info()
+                        : empty_daos_info;
     daos_opts.use_fs_layout = true;
     daos_opts.fs_id = fs_id;
     daos_opts.fs_name = effective_param.fs_name;
     daos_opts.sys = d.sys_name();
-    daos_opts.pool = d.pool();
+    daos_opts.pool =
+        !d.pool().empty() ? d.pool() : FLAGS_mds_daos_default_pool;
     daos_opts.pool_uuid = d.pool_uuid();
-    daos_opts.container = d.container();
-    daos_opts.container_uuid = d.container_uuid();
-    daos_opts.exclusive_container =
-        d.has_exclusive_container() ? d.exclusive_container() : true;
+    daos_opts.container.clear();
+    daos_opts.container_uuid.clear();
+    daos_opts.exclusive_container = true;
     daos_opts.layout_version = d.layout_version();
     daos_opts.otype = d.otype();
     daos_opts.obj_shards = d.obj_shards();

@@ -27,18 +27,15 @@
 namespace dingofs {
 namespace blockaccess {
 
-// Control-plane helper for MDS CreateFs:
-// - Normalizes & validates *opts;
+// Control-plane helper for MDS CreateFs (1 FS = 1 exclusive unlabeled UUID
+// container):
+// - Normalizes & validates *opts (enforcing exclusive_container == true);
 // - Connects to pool and fills opts->pool_uuid;
-// - Exclusive mode (opts->exclusive_container == true): creates dedicated
-//   container (with rd_fac, rd_lvl, ec_cell_sz, csum properties) if absent or
-//   adopts an unclaimed pre-created exclusive container, writes
-//   dingofs.container.mode="exclusive" and dingofs.fs.<fs_id>.layout;
-// - Shared mode (opts->exclusive_container == false): opens pre-created shared
-//   container, rejects if marked "exclusive", queries & inherits/validates
-//   container ec_cell_sz and rd_fac, writes dingofs.container.mode="shared"
-//   and dingofs.fs.<fs_id>.layout;
-// - Fills opts->container_uuid and sets *created_new_container.
+// - Creates a brand-new unlabeled dedicated container via daos_cont_create
+//   (with rd_fac, rd_lvl, ec_cell_sz, csum properties), writes
+//   dingofs.container.mode="exclusive" and dingofs.fs.layout;
+// - Clears opts->container, fills opts->container_uuid, and sets
+//   *created_new_container = true.
 Status ProvisionDaosContainerForCreateFs(DaosOptions* opts,
                                          bool* created_new_container);
 
@@ -48,11 +45,8 @@ Status RollbackDaosContainerForCreateFs(const DaosOptions& opts,
                                         bool created_new_container);
 
 // Control-plane helper for MDS GC ScanDelFs (RECYCLING state, keep_data=false):
-// - Exclusive mode: verifies container is not marked "shared" and destroys the
-//   entire container in O(1) via daos_cont_destroy(force=1);
-// - Shared mode: crash-idempotently punches all 2*N OIDs belonging to
-//   opts.fs_id first, then removes dingofs.fs.<fs_id>.layout via
-//   daos_cont_del_attr.
+// Verifies container is not marked "shared" and destroys the entire exclusive
+// container in O(1) via daos_cont_destroy(force=1).
 Status RecycleDaosFsData(const DaosOptions& opts);
 
 // Control-plane helper for MDS StatFs (df -h) & fsstat_service monitoring:

@@ -71,6 +71,10 @@ DEFINE_string(daos_akey_encoding, "string",
 DEFINE_bool(daos_inline_submit, true,
             "submit DAOS async block requests directly to lock-free DaosAccesser "
             "queues without bouncing through ObjectStorage global threadpool");
+DEFINE_uint32(daos_stale_reconnect_wait_ms, 45000,
+              "maximum milliseconds an in-flight async DAOS op waits/retries "
+              "across stale-handle (-DER_NO_HDL/-DER_EXCLUDED) reconnects "
+              "before failing");
 
 namespace {
 
@@ -154,8 +158,26 @@ bool ExtractJsonUintField(std::string_view json, std::string_view key,
 
 }  // namespace
 
-std::string DaosFsLayoutAttrName(uint32_t fs_id) {
+std::string DaosFsLayoutAttrName(uint32_t /*fs_id*/) {
+  return kDaosFsLayoutAttrName;
+}
+
+std::string LegacyDaosFsLayoutAttrName(uint32_t fs_id) {
   return "dingofs.fs." + std::to_string(fs_id) + ".layout";
+}
+
+uint32_t DeriveDaosContainerOidHiSeed(const DaosOptions& opts) {
+  const std::string target = !opts.container_uuid.empty()
+                                 ? ToLowerAscii(opts.container_uuid)
+                                 : ToLowerAscii(opts.container);
+  constexpr uint64_t kOidHiUuidSeed = 0x44414f5355554944ULL;  // "DAOSUUID"
+  uint64_t h_lo = 0;
+  uint64_t h_hi = 0;
+  DaosMurmurHash3_128(target.data(), target.size(), kOidHiUuidSeed, &h_lo,
+                      &h_hi);
+  const uint32_t seed =
+      static_cast<uint32_t>((h_lo ^ (h_lo >> 32)) & 0xFFFFFFFFu);
+  return seed != 0 ? seed : 1u;
 }
 
 namespace {
@@ -518,6 +540,11 @@ bool NormalizeAndValidateDaosLayout(DaosOptions* opts, std::string* err) {
     return false;
   };
   if (opts == nullptr) return fail("DaosOptions is null");
+  if (!opts->exclusive_container) {
+    return fail(
+        "shared DAOS container mode (exclusive_container=false) is not "
+        "supported; 1 FS = 1 exclusive container");
+  }
   if (opts->EffectivePool().empty()) {
     return fail("DAOS pool is empty");
   }

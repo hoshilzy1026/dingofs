@@ -204,6 +204,7 @@ class MDSClient {
 
   struct CreateFsParams {
     uint32_t fs_id;
+    std::string fs_type;
     std::string partition_type;
     uint32_t chunk_size;
     uint32_t block_size;
@@ -429,6 +430,7 @@ class MdsCommandRunner {
     S3Info s3_info;
     RadosInfo rados_info;
     DaosInfo daos_info;
+    std::string fs_type;
   };
 
   static bool Run(const Options& options, const std::string& mds_addr,

@@ -127,13 +127,15 @@ static std::string RenderStorageInfo(const pb::mds::FsExtra& fs_extra) {
     result += fmt::format("path: {}", fs_extra.file_info().path());
   } else if (fs_extra.has_daos_info()) {
     const auto& d = fs_extra.daos_info();
-    const bool excl =
-        d.has_exclusive_container() ? d.exclusive_container() : true;
-    result += fmt::format("daos ({})", excl ? "exclusive" : "shared");
+    result += "daos (exclusive)";
     result += "<br>";
-    result += fmt::format("pool: {} ({})", d.pool(), d.pool_uuid());
+    result += d.pool().empty()
+                  ? fmt::format("pool: {}", d.pool_uuid())
+                  : fmt::format("pool: {} ({})", d.pool(), d.pool_uuid());
     result += "<br>";
-    result += fmt::format("cont: {} ({})", d.container(), d.container_uuid());
+    result += d.container().empty()
+                  ? fmt::format("cont: {}", d.container_uuid())
+                  : fmt::format("cont: {} ({})", d.container(), d.container_uuid());
     result += "<br>";
     result += fmt::format("layout: {} shards={} buckets={} {}/{} stripe={}B",
                           d.otype(), d.obj_shards(), d.dkey_buckets(), d.rp_oclass(),

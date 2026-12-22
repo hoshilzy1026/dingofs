@@ -91,8 +91,16 @@ struct DaosPoolSpaceInfo {
 inline constexpr char kDaosContModeAttrName[] = "dingofs.container.mode";
 inline constexpr char kDaosContModeExclusive[] = "exclusive";
 inline constexpr char kDaosContModeShared[] = "shared";
+inline constexpr char kDaosFsLayoutAttrName[] = "dingofs.fs.layout";
 
-std::string DaosFsLayoutAttrName(uint32_t fs_id);
+std::string DaosFsLayoutAttrName(uint32_t fs_id = 0);
+std::string LegacyDaosFsLayoutAttrName(uint32_t fs_id);
+
+// Deterministically derive the non-zero 32-bit user domain of oid.hi from
+// container_uuid (lowercased ASCII hashed with fixed-seed MurmurHash3_128;
+// falls back to EffectiveContainer() when container_uuid is unset in unit
+// tests). Ensures cross-container JumpMap de-skewing without relying on fs_id.
+uint32_t DeriveDaosContainerOidHiSeed(const DaosOptions& opts);
 
 // Parse EC data cell count k and parity cell count p from "EC_<k>P<p>G..."
 // (returns 0 if not EC).
@@ -174,6 +182,7 @@ DECLARE_string(daos_otype);
 DECLARE_string(daos_akey_encoding);
 DECLARE_bool(daos_inline_submit);
 DECLARE_int32(daos_max_inflight_per_eq);
+DECLARE_uint32(daos_stale_reconnect_wait_ms);
 
 }  // namespace blockaccess
 }  // namespace dingofs

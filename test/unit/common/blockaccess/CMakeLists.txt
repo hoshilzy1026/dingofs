@@ -24,3 +24,8 @@ target_link_libraries(test_blockaccess
     block_accesser
    ${TEST_DEPS_WITHOUT_MAIN}
 )
+
+if(WITH_LIBDAOS AND DAOS_INCLUDE_DIR)
+  target_include_directories(test_blockaccess PRIVATE ${DAOS_INCLUDE_DIR})
+  target_compile_definitions(test_blockaccess PRIVATE DINGOFS_WITH_LIBDAOS=1)
+endif()

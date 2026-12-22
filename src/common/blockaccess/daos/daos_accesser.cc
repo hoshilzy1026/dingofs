@@ -15,6 +15,7 @@
  */
 
 #include "common/blockaccess/daos/daos_accesser.h"
+#include "common/blockaccess/daos/daos_test_hooks.h"
 
 #include <daos.h>
 #include <daos_cont.h>
@@ -51,6 +52,52 @@
 
 namespace dingofs {
 namespace blockaccess {
+
+namespace {
+
+const DaosClientOps kDefaultDaosClientOps = {
+    .init = &daos_init,
+    .fini = &daos_fini,
+    .pool_connect = &daos_pool_connect,
+    .pool_disconnect = &daos_pool_disconnect,
+    .pool_query = &daos_pool_query,
+    .cont_create = &daos_cont_create,
+    .cont_destroy = &daos_cont_destroy,
+    .cont_open = &daos_cont_open,
+    .cont_close = &daos_cont_close,
+    .cont_query = &daos_cont_query,
+    .cont_set_attr = &daos_cont_set_attr,
+    .cont_get_attr = &daos_cont_get_attr,
+    .cont_del_attr = &daos_cont_del_attr,
+    .obj_generate_oid = &daos_obj_generate_oid,
+    .obj_open = &daos_obj_open,
+    .obj_close = &daos_obj_close,
+    .obj_update = &daos_obj_update,
+    .obj_fetch = &daos_obj_fetch,
+    .obj_punch_dkeys = &daos_obj_punch_dkeys,
+    .obj_punch_akeys = &daos_obj_punch_akeys,
+    .obj_query_key = &daos_obj_query_key,
+    .eq_create = &daos_eq_create,
+    .eq_destroy = &daos_eq_destroy,
+    .eq_poll = &daos_eq_poll,
+    .event_init = &daos_event_init,
+    .event_fini = &daos_event_fini,
+};
+
+const DaosClientOps* g_daos_ops = &kDefaultDaosClientOps;
+
+}  // namespace
+
+const DaosClientOps* GetDefaultDaosClientOps() {
+  return &kDefaultDaosClientOps;
+}
+
+const DaosClientOps* SetDaosClientOpsForTest(const DaosClientOps* ops) {
+  const DaosClientOps* prev = g_daos_ops;
+  g_daos_ops = (ops != nullptr) ? ops : &kDefaultDaosClientOps;
+  return prev;
+}
+
 namespace {
 
 constexpr daos_size_t kCellSize = 1;
@@ -287,10 +334,10 @@ inline uint64_t PackBenchKeyU64(std::string_view piece_key) {
           const uint64_t client_tid =
               ((static_cast<uint64_t>(cid) & 0xFFFULL) << 12) |
               (static_cast<uint64_t>(tid) & 0xFFFULL);
-          const uint64_t low40 = (piece == 0)
-                                     ? (seq & 0xFFFFFFFFFFULL)
-                                     : (((piece & 0xFULL) << 36) |
-                                        (seq & 0xFFFFFFFFFULL));
+          const uint64_t low40 =
+              (piece == 0)
+                  ? (seq & 0xFFFFFFFFFFULL)
+                  : (((piece & 0xFULL) << 36) | (seq & 0xFFFFFFFFFULL));
           return (client_tid << 40) | low40;
         }
       }
@@ -484,12 +531,12 @@ int ReadContUserAttr(daos_handle_t coh, const char* attr_name,
   const char* names[1] = {attr_name};
   void* bufs[1] = {nullptr};
   size_t sizes[1] = {0};
-  int rc = daos_cont_get_attr(coh, 1, names, bufs, sizes, nullptr);
+  int rc = g_daos_ops->cont_get_attr(coh, 1, names, bufs, sizes, nullptr);
   if (rc != 0) return rc;
   std::string val(sizes[0], '\0');
   if (sizes[0] > 0) {
     bufs[0] = val.data();
-    rc = daos_cont_get_attr(coh, 1, names, bufs, sizes, nullptr);
+    rc = g_daos_ops->cont_get_attr(coh, 1, names, bufs, sizes, nullptr);
     if (rc != 0) return rc;
   }
   *out_val = std::move(val);
@@ -501,12 +548,12 @@ int WriteContUserAttr(daos_handle_t coh, const char* name,
   const char* names[1] = {name};
   const void* vals[1] = {val.data()};
   const size_t sizes[1] = {val.size()};
-  return daos_cont_set_attr(coh, 1, names, vals, sizes, nullptr);
+  return g_daos_ops->cont_set_attr(coh, 1, names, vals, sizes, nullptr);
 }
 
 int DeleteContUserAttr(daos_handle_t coh, const char* name) {
   const char* names[1] = {name};
-  int rc = daos_cont_del_attr(coh, 1, names, nullptr);
+  int rc = g_daos_ops->cont_del_attr(coh, 1, names, nullptr);
   return rc == -DER_NONEXIST ? 0 : rc;
 }
 
@@ -523,12 +570,64 @@ uint64_t CsumStrToDaosProp(const std::string& csum) {
 // dingo-cache, multi-mount SDK clients).
 class DaosRuntime {
  public:
+  // Reference-counted handle leases enforce libdaos's strict reverse teardown
+  // order (oh -> coh -> poh -> daos_fini). Even during concurrent hot
+  // reconnects across multiple filesystems sharing a PoolConn, an evicted coh
+  // is never closed until every child shard oh opened from it is closed, and an
+  // evicted poh is never disconnected until every child coh opened from it is
+  // closed (avoiding -DER_BUSY leaks in client daos_hhash).
+  struct PoolHdlLease {
+    daos_handle_t poh{DAOS_HDL_INVAL};
+    bool owns_daos_ref{false};
+
+    PoolHdlLease(daos_handle_t h, bool owns_ref)
+        : poh(h), owns_daos_ref(owns_ref) {}
+    PoolHdlLease(const PoolHdlLease&) = delete;
+    PoolHdlLease& operator=(const PoolHdlLease&) = delete;
+
+    ~PoolHdlLease() {
+      if (!daos_handle_is_inval(poh)) {
+        int rc = g_daos_ops->pool_disconnect(poh, nullptr);
+        if (rc != 0) {
+          LOG(WARNING) << "daos_pool_disconnect failed: " << d_errdesc(rc);
+        }
+        poh = DAOS_HDL_INVAL;
+      }
+      if (owns_daos_ref) {
+        DaosRuntime::Instance().ReleaseDaos();
+      }
+    }
+  };
+
+  struct ContHdlLease {
+    std::shared_ptr<PoolHdlLease> pool_lease;
+    daos_handle_t coh{DAOS_HDL_INVAL};
+
+    ContHdlLease(std::shared_ptr<PoolHdlLease> parent, daos_handle_t h)
+        : pool_lease(std::move(parent)), coh(h) {}
+    ContHdlLease(const ContHdlLease&) = delete;
+    ContHdlLease& operator=(const ContHdlLease&) = delete;
+
+    ~ContHdlLease() {
+      if (!daos_handle_is_inval(coh)) {
+        int rc = g_daos_ops->cont_close(coh, nullptr);
+        if (rc != 0) {
+          LOG(WARNING) << "daos_cont_close failed: " << d_errdesc(rc);
+        }
+        coh = DAOS_HDL_INVAL;
+      }
+      pool_lease.reset();
+    }
+  };
+
   struct PoolConn {
     std::string sys;
     std::string pool_arg;
     std::string pool_uuid;
     std::shared_mutex mu;
     daos_handle_t poh{DAOS_HDL_INVAL};
+    std::shared_ptr<PoolHdlLease> lease;
+    std::atomic<uint64_t> gen{1};
     int refs{0};
   };
 
@@ -538,6 +637,8 @@ class DaosRuntime {
     std::string cont_uuid;
     std::shared_mutex mu;
     daos_handle_t coh{DAOS_HDL_INVAL};
+    std::shared_ptr<ContHdlLease> lease;
+    std::atomic<uint64_t> gen{1};
     int refs{0};
   };
 
@@ -574,8 +675,8 @@ class DaosRuntime {
     daos_pool_info_t pinfo{};
     pinfo.pi_bits = 0;
     const char* sys_c = sys.empty() ? nullptr : sys.c_str();
-    rc = daos_pool_connect(pool.c_str(), sys_c, DAOS_PC_RW, &poh, &pinfo,
-                           nullptr);
+    rc = g_daos_ops->pool_connect(pool.c_str(), sys_c, DAOS_PC_RW, &poh, &pinfo,
+                                  nullptr);
     if (rc != 0) {
       ReleaseDaosLocked();
       return rc;
@@ -586,7 +687,7 @@ class DaosRuntime {
     auto uit = pools_by_key_.find(uuid_key);
     if (uit != pools_by_key_.end()) {
       // Already connected under UUID/label alias: reuse single poh!
-      daos_pool_disconnect(poh, nullptr);
+      g_daos_ops->pool_disconnect(poh, nullptr);
       ReleaseDaosLocked();
       ++uit->second->refs;
       pools_by_key_[key] = uit->second;
@@ -599,6 +700,7 @@ class DaosRuntime {
     conn->pool_arg = pool;
     conn->pool_uuid = uuid_str;
     conn->poh = poh;
+    conn->lease = std::make_shared<PoolHdlLease>(poh, /*owns_ref=*/true);
     conn->refs = 1;
     pools_by_key_[key] = conn;
     pools_by_key_[uuid_key] = conn;
@@ -608,24 +710,22 @@ class DaosRuntime {
 
   void ReleasePool(std::shared_ptr<PoolConn> conn) {
     if (!conn) return;
-    std::lock_guard<std::mutex> lock(mu_);
-    if (--conn->refs > 0) return;
+    std::shared_ptr<PoolHdlLease> retired_lease;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (--conn->refs > 0) return;
 
-    for (auto it = pools_by_key_.begin(); it != pools_by_key_.end();) {
-      if (it->second == conn) {
-        it = pools_by_key_.erase(it);
-      } else {
-        ++it;
-      }
-    }
-    if (!daos_handle_is_inval(conn->poh)) {
-      int rc = daos_pool_disconnect(conn->poh, nullptr);
-      if (rc != 0) {
-        LOG(WARNING) << "daos_pool_disconnect failed: " << d_errdesc(rc);
+      for (auto it = pools_by_key_.begin(); it != pools_by_key_.end();) {
+        if (it->second == conn) {
+          it = pools_by_key_.erase(it);
+        } else {
+          ++it;
+        }
       }
       conn->poh = DAOS_HDL_INVAL;
+      retired_lease = std::move(conn->lease);
     }
-    ReleaseDaosLocked();
+    retired_lease.reset();
   }
 
   int AcquireContainer(const std::shared_ptr<PoolConn>& pool,
@@ -644,8 +744,8 @@ class DaosRuntime {
 
     daos_handle_t coh = DAOS_HDL_INVAL;
     daos_cont_info_t cinfo{};
-    int rc = daos_cont_open(pool->poh, container.c_str(), DAOS_COO_RW, &coh,
-                            &cinfo, nullptr);
+    int rc = g_daos_ops->cont_open(pool->poh, container.c_str(), DAOS_COO_RW,
+                                   &coh, &cinfo, nullptr);
     if (rc != 0) {
       return rc;
     }
@@ -654,7 +754,7 @@ class DaosRuntime {
     const std::string uuid_key = prefix + cuuid;
     auto uit = conts_by_key_.find(uuid_key);
     if (uit != conts_by_key_.end()) {
-      daos_cont_close(coh, nullptr);
+      g_daos_ops->cont_close(coh, nullptr);
       ++uit->second->refs;
       ++pool->refs;
       conts_by_key_[key] = uit->second;
@@ -668,6 +768,7 @@ class DaosRuntime {
     conn->cont_arg = container;
     conn->cont_uuid = cuuid;
     conn->coh = coh;
+    conn->lease = std::make_shared<ContHdlLease>(pool->lease, coh);
     conn->refs = 1;
     conts_by_key_[key] = conn;
     conts_by_key_[uuid_key] = conn;
@@ -677,6 +778,7 @@ class DaosRuntime {
 
   void ReleaseContainer(std::shared_ptr<ContConn> conn) {
     if (!conn) return;
+    std::shared_ptr<ContHdlLease> retired_lease;
     std::shared_ptr<PoolConn> pool_to_rel;
     {
       std::lock_guard<std::mutex> lock(mu_);
@@ -689,58 +791,94 @@ class DaosRuntime {
             ++it;
           }
         }
-        if (!daos_handle_is_inval(conn->coh)) {
-          int rc = daos_cont_close(conn->coh, nullptr);
-          if (rc != 0) {
-            LOG(WARNING) << "daos_cont_close failed: " << d_errdesc(rc);
-          }
-          conn->coh = DAOS_HDL_INVAL;
-        }
+        conn->coh = DAOS_HDL_INVAL;
+        retired_lease = std::move(conn->lease);
       }
     }
+    retired_lease.reset();
     if (pool_to_rel) {
       ReleasePool(std::move(pool_to_rel));
     }
   }
 
-  int ReconnectHandles(const std::shared_ptr<PoolConn>& pool,
-                       const std::shared_ptr<ContConn>& cont) {
+  std::shared_ptr<ContHdlLease> SnapshotContainerLease(
+      const std::shared_ptr<ContConn>& cont, uint64_t* out_pool_gen,
+      uint64_t* out_cont_gen) {
     std::lock_guard<std::mutex> lock(mu_);
+    if (!cont) return nullptr;
+    if (out_pool_gen != nullptr && cont->pool) {
+      *out_pool_gen = cont->pool->gen.load(std::memory_order_acquire);
+    }
+    if (out_cont_gen != nullptr) {
+      *out_cont_gen = cont->gen.load(std::memory_order_acquire);
+    }
+    return cont->lease;
+  }
+
+  int ReconnectHandles(const std::shared_ptr<PoolConn>& pool,
+                       const std::shared_ptr<ContConn>& cont,
+                       uint64_t expected_pool_gen = 0,
+                       uint64_t expected_cont_gen = 0) {
     if (!pool) return -DER_INVAL;
+    // Hold retired leases outside mu_ so their destructors (if unreferenced by
+    // any mounted DaosAccesser shard table) run without holding mu_. When a
+    // DaosAccesser still holds active_cont_lease over its open shard_ohs, the
+    // old ContHdlLease & PoolHdlLease stay alive until CloseLocalShardTables()
+    // finishes closing every child oh first.
+    std::shared_ptr<PoolHdlLease> retired_pool_lease;
+    std::shared_ptr<ContHdlLease> retired_cont_lease;
     {
-      std::unique_lock<std::shared_mutex> plock(pool->mu);
-      daos_handle_t new_poh = DAOS_HDL_INVAL;
-      const char* sys_c = pool->sys.empty() ? nullptr : pool->sys.c_str();
-      const std::string target =
-          !pool->pool_uuid.empty() ? pool->pool_uuid : pool->pool_arg;
-      int rc = daos_pool_connect(target.c_str(), sys_c, DAOS_PC_RW, &new_poh,
-                                 nullptr, nullptr);
-      if (rc != 0) return rc;
-      if (!daos_handle_is_inval(pool->poh)) {
-        daos_pool_disconnect(pool->poh, nullptr);
+      std::lock_guard<std::mutex> lock(mu_);
+      const uint64_t cur_pgen = pool->gen.load(std::memory_order_relaxed);
+      if (expected_pool_gen == 0 || cur_pgen == expected_pool_gen ||
+          !pool->lease) {
+        std::unique_lock<std::shared_mutex> plock(pool->mu);
+        int rc = AcquireDaosLocked();
+        if (rc != 0) return rc;
+        daos_handle_t new_poh = DAOS_HDL_INVAL;
+        const char* sys_c = pool->sys.empty() ? nullptr : pool->sys.c_str();
+        const std::string target =
+            !pool->pool_uuid.empty() ? pool->pool_uuid : pool->pool_arg;
+        rc = g_daos_ops->pool_connect(target.c_str(), sys_c, DAOS_PC_RW,
+                                      &new_poh, nullptr, nullptr);
+        if (rc != 0) {
+          ReleaseDaosLocked();
+          return rc;
+        }
+        retired_pool_lease = std::move(pool->lease);
+        pool->lease = std::make_shared<PoolHdlLease>(new_poh, /*owns_ref=*/true);
+        pool->poh = new_poh;
+        pool->gen.fetch_add(1, std::memory_order_release);
       }
-      pool->poh = new_poh;
-    }
-    if (cont) {
-      std::unique_lock<std::shared_mutex> clock(cont->mu);
-      daos_handle_t new_coh = DAOS_HDL_INVAL;
-      const std::string target =
-          !cont->cont_uuid.empty() ? cont->cont_uuid : cont->cont_arg;
-      int rc = daos_cont_open(pool->poh, target.c_str(), DAOS_COO_RW, &new_coh,
-                              nullptr, nullptr);
-      if (rc != 0) return rc;
-      if (!daos_handle_is_inval(cont->coh)) {
-        daos_cont_close(cont->coh, nullptr);
+      if (cont) {
+        const uint64_t cur_cgen = cont->gen.load(std::memory_order_relaxed);
+        const bool parent_changed =
+            !cont->lease || cont->lease->pool_lease != pool->lease;
+        if (expected_cont_gen == 0 || cur_cgen == expected_cont_gen ||
+            parent_changed) {
+          std::unique_lock<std::shared_mutex> clock(cont->mu);
+          daos_handle_t new_coh = DAOS_HDL_INVAL;
+          const std::string target =
+              !cont->cont_uuid.empty() ? cont->cont_uuid : cont->cont_arg;
+          int rc = g_daos_ops->cont_open(pool->poh, target.c_str(), DAOS_COO_RW,
+                                         &new_coh, nullptr, nullptr);
+          if (rc != 0) return rc;
+          retired_cont_lease = std::move(cont->lease);
+          cont->lease = std::make_shared<ContHdlLease>(pool->lease, new_coh);
+          cont->coh = new_coh;
+          cont->gen.fetch_add(1, std::memory_order_release);
+        }
       }
-      cont->coh = new_coh;
     }
+    retired_cont_lease.reset();
+    retired_pool_lease.reset();
     return 0;
   }
 
  private:
   int AcquireDaosLocked() {
     if (daos_refs_ == 0) {
-      int rc = daos_init();
+      int rc = g_daos_ops->init();
       if (rc != 0) {
         LOG(ERROR) << "daos_init failed: " << d_errdesc(rc);
         return rc;
@@ -753,7 +891,7 @@ class DaosRuntime {
   void ReleaseDaosLocked() {
     if (daos_refs_ <= 0) return;
     if (--daos_refs_ == 0) {
-      int rc = daos_fini();
+      int rc = g_daos_ops->fini();
       if (rc != 0) {
         LOG(WARNING) << "daos_fini failed: " << d_errdesc(rc);
       }
@@ -780,20 +918,13 @@ Status ProvisionDaosContainerForCreateFs(DaosOptions* opts,
     return Status::InvalidParam("DAOS fs_id must be > 0");
   }
 
-  const bool user_set_ec_cell_sz = (opts->ec_cell_sz != 0);
   std::string err;
   if (!NormalizeAndValidateDaosLayout(opts, &err)) {
     return Status::InvalidParam(err);
   }
-  if (opts->exclusive_container) {
-    if (opts->container.empty() && opts->container_uuid.empty()) {
-      opts->container = "dingofs_" + std::to_string(opts->fs_id);
-    }
-  } else if (opts->EffectiveContainer().empty()) {
-    return Status::InvalidParam(
-        "DAOS container name/UUID must be specified when "
-        "exclusive_container=false");
-  }
+  // 1 FS = 1 dedicated unlabeled container identified strictly by UUID.
+  opts->container.clear();
+  opts->container_uuid.clear();
 
   std::shared_ptr<DaosRuntime::PoolConn> pool_conn;
   int rc = DaosRuntime::Instance().AcquirePool(opts->sys, opts->EffectivePool(),
@@ -807,164 +938,64 @@ Status ProvisionDaosContainerForCreateFs(DaosOptions* opts,
     if (pool_conn) DaosRuntime::Instance().ReleasePool(std::move(pool_conn));
   };
 
-  const std::string cont_target = opts->EffectiveContainer();
+  daos_prop_t* prop = daos_prop_alloc(6);
+  if (prop == nullptr) {
+    release_pool();
+    return Status::OutOfMemory("daos_prop_alloc failed");
+  }
+  prop->dpp_entries[0].dpe_type = DAOS_PROP_CO_REDUN_FAC;
+  prop->dpp_entries[0].dpe_val = opts->rd_fac;
+  prop->dpp_entries[1].dpe_type = DAOS_PROP_CO_REDUN_LVL;
+  prop->dpp_entries[1].dpe_val = opts->rd_lvl;
+  prop->dpp_entries[2].dpe_type = DAOS_PROP_CO_EC_CELL_SZ;
+  prop->dpp_entries[2].dpe_val = opts->ec_cell_sz;
+  prop->dpp_entries[3].dpe_type = DAOS_PROP_CO_CSUM;
+  prop->dpp_entries[3].dpe_val = CsumStrToDaosProp(opts->csum);
+  prop->dpp_entries[4].dpe_type = DAOS_PROP_CO_CSUM_CHUNK_SIZE;
+  prop->dpp_entries[4].dpe_val = opts->csum_chunk_size;
+  prop->dpp_entries[5].dpe_type = DAOS_PROP_CO_CSUM_SERVER_VERIFY;
+  prop->dpp_entries[5].dpe_val =
+      (opts->csum != "off" && opts->csum_server_verify)
+          ? DAOS_PROP_CO_CSUM_SV_ON
+          : DAOS_PROP_CO_CSUM_SV_OFF;
+
+  uuid_t cuuid{};
+  rc = g_daos_ops->cont_create(pool_conn->poh, &cuuid, prop, nullptr);
+  daos_prop_free(prop);
+  if (rc != 0) {
+    release_pool();
+    return StatusFromDaos(rc, false);
+  }
+  opts->container_uuid = FormatUuidLower(cuuid);
+
   daos_handle_t coh = DAOS_HDL_INVAL;
   daos_cont_info_t cinfo{};
-  bool newly_created = false;
-
-  if (opts->exclusive_container) {
-    rc = daos_cont_open(pool_conn->poh, cont_target.c_str(), DAOS_COO_RW, &coh,
-                        &cinfo, nullptr);
-    if (rc == -DER_NONEXIST) {
-      if (opts->container.empty()) {
-        release_pool();
-        return Status::NotFound("DAOS container UUID not found: " +
-                                cont_target);
-      }
-      daos_prop_t* prop = daos_prop_alloc(6);
-      if (prop == nullptr) {
-        release_pool();
-        return Status::OutOfMemory("daos_prop_alloc failed");
-      }
-      prop->dpp_entries[0].dpe_type = DAOS_PROP_CO_REDUN_FAC;
-      prop->dpp_entries[0].dpe_val = opts->rd_fac;
-      prop->dpp_entries[1].dpe_type = DAOS_PROP_CO_REDUN_LVL;
-      prop->dpp_entries[1].dpe_val = opts->rd_lvl;
-      prop->dpp_entries[2].dpe_type = DAOS_PROP_CO_EC_CELL_SZ;
-      prop->dpp_entries[2].dpe_val = opts->ec_cell_sz;
-      prop->dpp_entries[3].dpe_type = DAOS_PROP_CO_CSUM;
-      prop->dpp_entries[3].dpe_val = CsumStrToDaosProp(opts->csum);
-      prop->dpp_entries[4].dpe_type = DAOS_PROP_CO_CSUM_CHUNK_SIZE;
-      prop->dpp_entries[4].dpe_val = opts->csum_chunk_size;
-      prop->dpp_entries[5].dpe_type = DAOS_PROP_CO_CSUM_SERVER_VERIFY;
-      prop->dpp_entries[5].dpe_val =
-          (opts->csum != "off" && opts->csum_server_verify)
-              ? DAOS_PROP_CO_CSUM_SV_ON
-              : DAOS_PROP_CO_CSUM_SV_OFF;
-
-      uuid_t cuuid{};
-      rc = daos_cont_create_with_label(pool_conn->poh, opts->container.c_str(),
-                                       prop, &cuuid, nullptr);
-      daos_prop_free(prop);
-      if (rc != 0) {
-        release_pool();
-        return StatusFromDaos(rc, false);
-      }
-      newly_created = true;
-      opts->container_uuid = FormatUuidLower(cuuid);
-
-      rc = daos_cont_open(pool_conn->poh, opts->container_uuid.c_str(),
-                          DAOS_COO_RW, &coh, &cinfo, nullptr);
-      if (rc != 0) {
-        daos_cont_destroy(pool_conn->poh, opts->container_uuid.c_str(),
-                          /*force=*/1, nullptr);
-        release_pool();
-        return StatusFromDaos(rc, false);
-      }
-    } else if (rc != 0) {
-      release_pool();
-      return StatusFromDaos(rc, false);
-    } else {
-      // Adopting an existing unclaimed container in exclusive mode: verify it
-      // is not already claimed by another exclusive or shared FS!
-      opts->container_uuid = FormatUuidLower(cinfo.ci_uuid);
-      std::string existing_mode;
-      int mrc = ReadContUserAttr(coh, kDaosContModeAttrName, &existing_mode);
-      if (mrc == 0 && !existing_mode.empty()) {
-        daos_cont_close(coh, nullptr);
-        release_pool();
-        return Status::Exist(
-            "DAOS container '" + cont_target +
-            "' is already claimed by DingoFS (mode=" + existing_mode + ")");
-      }
-    }
-  } else {
-    // Shared container mode: container must pre-exist.
-    rc = daos_cont_open(pool_conn->poh, cont_target.c_str(), DAOS_COO_RW, &coh,
-                        &cinfo, nullptr);
-    if (rc != 0) {
-      release_pool();
-      return StatusFromDaos(rc, false);
-    }
-    opts->container_uuid = FormatUuidLower(cinfo.ci_uuid);
-
-    std::string existing_mode;
-    int mrc = ReadContUserAttr(coh, kDaosContModeAttrName, &existing_mode);
-    if (mrc == 0 && existing_mode == kDaosContModeExclusive) {
-      daos_cont_close(coh, nullptr);
-      release_pool();
-      return Status::InvalidParam(
-          "DAOS container '" + cont_target +
-          "' is marked exclusive by another filesystem; refusing shared mount");
-    }
-
-    const std::string layout_attr_key = DaosFsLayoutAttrName(opts->fs_id);
-    std::string existing_layout;
-    if (ReadContUserAttr(coh, layout_attr_key.c_str(), &existing_layout) == 0) {
-      daos_cont_close(coh, nullptr);
-      release_pool();
-      return Status::Exist("DAOS shared container already has layout for " +
-                           layout_attr_key);
-    }
-  }
-
-  // If the container was pre-existing (shared or adopted exclusive), query its
-  // real DAOS_PROP_CO_EC_CELL_SZ / REDUN_FAC / STATUS to prevent stripe drift.
-  if (!newly_created) {
-    daos_prop_t* qprop = daos_prop_alloc(3);
-    qprop->dpp_entries[0].dpe_type = DAOS_PROP_CO_STATUS;
-    qprop->dpp_entries[1].dpe_type = DAOS_PROP_CO_EC_CELL_SZ;
-    qprop->dpp_entries[2].dpe_type = DAOS_PROP_CO_REDUN_FAC;
-    rc = daos_cont_query(coh, nullptr, qprop, nullptr);
-    if (rc == 0) {
-      struct daos_co_status co_st{};
-      daos_prop_val_2_co_status(qprop->dpp_entries[0].dpe_val, &co_st);
-      if (co_st.dcs_status == DAOS_PROP_CO_UNCLEAN) {
-        daos_prop_free(qprop);
-        daos_cont_close(coh, nullptr);
-        release_pool();
-        return Status::IoError("DAOS container is in UNCLEAN status");
-      }
-      const uint64_t real_cell_sz = qprop->dpp_entries[1].dpe_val;
-      opts->rd_fac = static_cast<uint32_t>(qprop->dpp_entries[2].dpe_val);
-      if (real_cell_sz > 0) {
-        if (user_set_ec_cell_sz && opts->ec_cell_sz != real_cell_sz) {
-          daos_prop_free(qprop);
-          daos_cont_close(coh, nullptr);
-          release_pool();
-          return Status::InvalidParam(
-              "requested ec_cell_sz=" + std::to_string(opts->ec_cell_sz) +
-              " conflicts with existing container ec_cell_sz=" +
-              std::to_string(real_cell_sz));
-        }
-        opts->ec_cell_sz = static_cast<uint32_t>(real_cell_sz);
-      }
-    }
-    daos_prop_free(qprop);
-  }
-
-  // Persist container mode tag + per-FS layout User Attribute.
-  const char* mode_str =
-      opts->exclusive_container ? kDaosContModeExclusive : kDaosContModeShared;
-  rc = WriteContUserAttr(coh, kDaosContModeAttrName, mode_str);
-  if (rc == 0) {
-    const std::string layout_key = DaosFsLayoutAttrName(opts->fs_id);
-    const std::string layout_val = SerializeDaosLayoutAttr(*opts);
-    rc = WriteContUserAttr(coh, layout_key.c_str(), layout_val);
-  }
-
-  daos_cont_close(coh, nullptr);
+  rc = g_daos_ops->cont_open(pool_conn->poh, opts->container_uuid.c_str(),
+                             DAOS_COO_RW, &coh, &cinfo, nullptr);
   if (rc != 0) {
-    if (newly_created) {
-      daos_cont_destroy(pool_conn->poh, opts->EffectiveContainer().c_str(),
-                        /*force=*/1, nullptr);
-    }
+    g_daos_ops->cont_destroy(pool_conn->poh, opts->container_uuid.c_str(),
+                             /*force=*/1, nullptr);
+    release_pool();
+    return StatusFromDaos(rc, false);
+  }
+
+  // Persist container mode tag + per-container FS layout User Attribute.
+  rc = WriteContUserAttr(coh, kDaosContModeAttrName, kDaosContModeExclusive);
+  if (rc == 0) {
+    const std::string layout_val = SerializeDaosLayoutAttr(*opts);
+    rc = WriteContUserAttr(coh, kDaosFsLayoutAttrName, layout_val);
+  }
+
+  g_daos_ops->cont_close(coh, nullptr);
+  if (rc != 0) {
+    g_daos_ops->cont_destroy(pool_conn->poh, opts->container_uuid.c_str(),
+                             /*force=*/1, nullptr);
     release_pool();
     return StatusFromDaos(rc, false);
   }
 
   if (created_new_container != nullptr) {
-    *created_new_container = newly_created;
+    *created_new_container = true;
   }
   release_pool();
   return Status::OK();
@@ -972,32 +1003,18 @@ Status ProvisionDaosContainerForCreateFs(DaosOptions* opts,
 
 Status RollbackDaosContainerForCreateFs(const DaosOptions& opts,
                                         bool created_new_container) {
+  if (!created_new_container || opts.EffectiveContainer().empty()) {
+    return Status::OK();
+  }
   std::shared_ptr<DaosRuntime::PoolConn> pool_conn;
   int rc = DaosRuntime::Instance().AcquirePool(opts.sys, opts.EffectivePool(),
                                                &pool_conn);
   if (rc != 0) return StatusFromDaos(rc, false);
 
-  Status st = Status::OK();
-  if (opts.exclusive_container && created_new_container) {
-    rc = daos_cont_destroy(pool_conn->poh, opts.EffectiveContainer().c_str(),
-                           /*force=*/1, nullptr);
-    st = StatusFromDaos(rc, /*missing_ok=*/true);
-  } else {
-    daos_handle_t coh = DAOS_HDL_INVAL;
-    rc = daos_cont_open(pool_conn->poh, opts.EffectiveContainer().c_str(),
-                        DAOS_COO_RW, &coh, nullptr, nullptr);
-    if (rc == 0) {
-      const std::string layout_key = DaosFsLayoutAttrName(opts.fs_id);
-      rc = DeleteContUserAttr(coh, layout_key.c_str());
-      if (opts.exclusive_container) {
-        DeleteContUserAttr(coh, kDaosContModeAttrName);
-      }
-      daos_cont_close(coh, nullptr);
-      st = StatusFromDaos(rc, /*missing_ok=*/true);
-    } else {
-      st = StatusFromDaos(rc, /*missing_ok=*/true);
-    }
-  }
+  rc = g_daos_ops->cont_destroy(pool_conn->poh,
+                                opts.EffectiveContainer().c_str(), /*force=*/1,
+                                nullptr);
+  Status st = StatusFromDaos(rc, /*missing_ok=*/true);
   DaosRuntime::Instance().ReleasePool(std::move(pool_conn));
   return st;
 }
@@ -1011,6 +1028,10 @@ Status RecycleDaosFsData(const DaosOptions& raw_opts) {
   if (!NormalizeAndValidateDaosLayout(&opts, &err)) {
     return Status::InvalidParam(err);
   }
+  const std::string cont_target = opts.EffectiveContainer();
+  if (cont_target.empty()) {
+    return Status::InvalidParam("DAOS container UUID is empty");
+  }
 
   std::shared_ptr<DaosRuntime::PoolConn> pool_conn;
   int rc = DaosRuntime::Instance().AcquirePool(opts.sys, opts.EffectivePool(),
@@ -1022,146 +1043,27 @@ Status RecycleDaosFsData(const DaosOptions& raw_opts) {
     return s;
   };
 
-  const std::string cont_target = opts.EffectiveContainer();
-  if (opts.exclusive_container) {
-    // Safety guard: peek container mode attribute first so an accidental
-    // metadata mismatch can never destroy a shared container.
-    daos_handle_t coh = DAOS_HDL_INVAL;
-    rc = daos_cont_open(pool_conn->poh, cont_target.c_str(), DAOS_COO_RO, &coh,
-                        nullptr, nullptr);
-    if (rc == -DER_NONEXIST) {
-      return finish(Status::OK());
-    }
-    if (rc == 0) {
-      std::string mode;
-      if (ReadContUserAttr(coh, kDaosContModeAttrName, &mode) == 0 &&
-          mode == kDaosContModeShared) {
-        daos_cont_close(coh, nullptr);
-        return finish(Status::InvalidParam(
-            "refusing daos_cont_destroy on container marked shared: " +
-            cont_target));
-      }
-      daos_cont_close(coh, nullptr);
-    }
-    rc = daos_cont_destroy(pool_conn->poh, cont_target.c_str(), /*force=*/1,
-                           nullptr);
-    return finish(StatusFromDaos(rc, /*missing_ok=*/true));
-  }
-
-  // Shared container mode:
-  // Crash-idempotent sequence:
-  //   1) Punch all 2 * N dedicated OIDs belonging to opts.fs_id;
-  //   2) Delete dingofs.fs.<fs_id>.layout User Attribute.
+  // Safety guard: peek container mode attribute first so an accidental
+  // metadata mismatch can never destroy a non-exclusive container.
   daos_handle_t coh = DAOS_HDL_INVAL;
-  rc = daos_cont_open(pool_conn->poh, cont_target.c_str(), DAOS_COO_RW, &coh,
-                      nullptr, nullptr);
+  rc = g_daos_ops->cont_open(pool_conn->poh, cont_target.c_str(), DAOS_COO_RO,
+                             &coh, nullptr, nullptr);
   if (rc == -DER_NONEXIST) {
     return finish(Status::OK());
   }
-  if (rc != 0) {
-    return finish(StatusFromDaos(rc, false));
-  }
-
-  const enum daos_otype_t otype = (opts.otype == "DAOS_OT_MULTI_HASHED")
-                                      ? DAOS_OT_MULTI_HASHED
-                                      : DAOS_OT_MULTI_UINT64;
-  std::vector<daos_obj_id_t> oids;
-  oids.reserve(static_cast<size_t>(opts.obj_shards) * 2);
-
-  auto append_table = [&](const std::string& oc_name, uint64_t hi_lo_tag) -> int {
-    if (oc_name.empty()) return 0;
-    int cid = daos_oclass_name2id(oc_name.c_str());
-    if (cid == OC_UNKNOWN) return -DER_INVAL;
-    for (uint32_t s = 0; s < opts.obj_shards; ++s) {
-      daos_obj_id_t oid{};
-      oid.hi = opts.fs_id;
-      oid.lo = hi_lo_tag | (static_cast<uint64_t>(s) + 1);
-      int grc = daos_obj_generate_oid(coh, &oid, otype,
-                                      static_cast<daos_oclass_id_t>(cid), 0, 0);
-      if (grc != 0) return grc;
-      oids.push_back(oid);
+  if (rc == 0) {
+    std::string mode;
+    if (ReadContUserAttr(coh, kDaosContModeAttrName, &mode) == 0 &&
+        mode == kDaosContModeShared) {
+      g_daos_ops->cont_close(coh, nullptr);
+      return finish(Status::InvalidParam(
+          "refusing daos_cont_destroy on container marked shared: " +
+          cont_target));
     }
-    return 0;
-  };
-
-  rc = append_table(opts.rp_oclass, 0ULL);
-  if (rc == 0 && !opts.ec_oclass.empty()) {
-    rc = append_table(opts.ec_oclass, 1ULL << 32);
+    g_daos_ops->cont_close(coh, nullptr);
   }
-  if (rc != 0) {
-    daos_cont_close(coh, nullptr);
-    return finish(StatusFromDaos(rc, false));
-  }
-
-  daos_handle_t eq = DAOS_HDL_INVAL;
-  rc = daos_eq_create(&eq);
-  if (rc != 0) {
-    daos_cont_close(coh, nullptr);
-    return finish(StatusFromDaos(rc, false));
-  }
-
-  constexpr size_t kPunchBatch = 64;
-  int first_err = 0;
-  for (size_t base = 0; base < oids.size() && first_err == 0;
-       base += kPunchBatch) {
-    const size_t cnt = std::min(kPunchBatch, oids.size() - base);
-    std::vector<daos_handle_t> ohs(cnt, DAOS_HDL_INVAL);
-    std::vector<daos_event_t> evs(cnt);
-    std::vector<bool> ev_live(cnt, false);
-    int launched = 0;
-
-    for (size_t i = 0; i < cnt; ++i) {
-      int orc = daos_obj_open(coh, oids[base + i], DAOS_OO_RW, &ohs[i], nullptr);
-      if (orc != 0) {
-        first_err = orc;
-        break;
-      }
-      orc = daos_event_init(&evs[i], eq, nullptr);
-      if (orc != 0) {
-        first_err = orc;
-        break;
-      }
-      ev_live[i] = true;
-      orc = daos_obj_punch(ohs[i], DAOS_TX_NONE, 0, &evs[i]);
-      if (orc != 0) {
-        first_err = orc;
-        break;
-      }
-      ++launched;
-    }
-
-    int completed = 0;
-    while (completed < launched) {
-      daos_event_t* done_evs[kPunchBatch];
-      int n = daos_eq_poll(eq, 1, DAOS_EQ_WAIT, kPunchBatch, done_evs);
-      if (n < 0) {
-        if (first_err == 0) first_err = n;
-        break;
-      }
-      for (int i = 0; i < n; ++i) {
-        if (done_evs[i]->ev_error != 0 &&
-            done_evs[i]->ev_error != -DER_NONEXIST && first_err == 0) {
-          first_err = done_evs[i]->ev_error;
-        }
-        ++completed;
-      }
-    }
-
-    for (size_t i = 0; i < cnt; ++i) {
-      if (ev_live[i]) daos_event_fini(&evs[i]);
-      if (!daos_handle_is_inval(ohs[i])) daos_obj_close(ohs[i], nullptr);
-    }
-  }
-
-  daos_eq_destroy(eq, DAOS_EQ_DESTROY_FORCE);
-  if (first_err != 0) {
-    daos_cont_close(coh, nullptr);
-    return finish(StatusFromDaos(first_err, false));
-  }
-
-  const std::string layout_key = DaosFsLayoutAttrName(opts.fs_id);
-  rc = DeleteContUserAttr(coh, layout_key.c_str());
-  daos_cont_close(coh, nullptr);
+  rc = g_daos_ops->cont_destroy(pool_conn->poh, cont_target.c_str(),
+                                /*force=*/1, nullptr);
   return finish(StatusFromDaos(rc, /*missing_ok=*/true));
 }
 
@@ -1176,12 +1078,16 @@ Status QueryDaosPoolSpace(const std::string& sys, const std::string& pool,
 
   daos_pool_info_t pinfo{};
   pinfo.pi_bits = DPI_SPACE | DPI_REBUILD_STATUS;
-  rc = daos_pool_query(pool_conn->poh, nullptr, &pinfo, nullptr, nullptr);
+  const uint64_t seen_pgen = pool_conn->gen.load(std::memory_order_acquire);
+  rc = g_daos_ops->pool_query(pool_conn->poh, nullptr, &pinfo, nullptr,
+                              nullptr);
   if (IsStaleHandleError(rc)) {
-    if (DaosRuntime::Instance().ReconnectHandles(pool_conn, nullptr) == 0) {
+    if (DaosRuntime::Instance().ReconnectHandles(pool_conn, nullptr, seen_pgen,
+                                                 0) == 0) {
       pinfo = daos_pool_info_t{};
       pinfo.pi_bits = DPI_SPACE | DPI_REBUILD_STATUS;
-      rc = daos_pool_query(pool_conn->poh, nullptr, &pinfo, nullptr, nullptr);
+      rc = g_daos_ops->pool_query(pool_conn->poh, nullptr, &pinfo, nullptr,
+                                  nullptr);
     }
   }
   DaosRuntime::Instance().ReleasePool(std::move(pool_conn));
@@ -1193,9 +1099,8 @@ Status QueryDaosPoolSpace(const std::string& sys, const std::string& pool,
   info->nvme_free_bytes = pinfo.pi_space.ps_space.s_free[DAOS_MEDIA_NVME];
   info->total_targets = pinfo.pi_ntargets;
   info->disabled_targets = pinfo.pi_ndisabled;
-  info->rebuild_busy =
-      (pinfo.pi_rebuild_st.rs_version > 0 &&
-       pinfo.pi_rebuild_st.rs_state == DRS_IN_PROGRESS);
+  info->rebuild_busy = (pinfo.pi_rebuild_st.rs_version > 0 &&
+                        pinfo.pi_rebuild_st.rs_state == DRS_IN_PROGRESS);
   info->rebuild_status = pinfo.pi_rebuild_st.rs_errno;
   return Status::OK();
 }
@@ -1243,6 +1148,7 @@ struct DaosAccesser::Impl {
     uint32_t retry_attempt{0};
     uint32_t max_retries{0};
     uint64_t retry_at_ns{0};
+    uint64_t first_retry_ns{0};
 
     uint64_t t_ctx_start_ns{0};
     uint64_t t_daos_enter_ns{0};
@@ -1321,6 +1227,7 @@ struct DaosAccesser::Impl {
       retry_attempt = 0;
       max_retries = 0;
       retry_at_ns = 0;
+      first_retry_ns = 0;
       key_len = 0;
       key_ptr = key_inline;
       dkey_u64 = 0;
@@ -1472,7 +1379,8 @@ struct DaosAccesser::Impl {
 
   bool Start();
   void Shutdown();
-  bool OpenLocalShardTables();
+  bool OpenLocalShardTables(
+      std::shared_ptr<DaosRuntime::ContHdlLease>* out_retired = nullptr);
   void CloseLocalShardTables();
   void MaybeReconnectOnStale(int rc, uint64_t seen_gen = 0);
   void ScheduleAsyncReconnect(int rc, uint64_t seen_gen = 0);
@@ -1490,8 +1398,8 @@ struct DaosAccesser::Impl {
       const DaosKeyRoute route =
           RouteDaosBlockKey(piece_key, fallback_size, options);
       const bool use_ec = has_ec_table && route.use_ec;
-      *out_oh =
-          use_ec ? ec_shard_ohs[route.shard_index] : shard_ohs[route.shard_index];
+      *out_oh = use_ec ? ec_shard_ohs[route.shard_index]
+                       : shard_ohs[route.shard_index];
       *out_dkey_u64 = route.dkey_u64;
       d_iov_set(out_dkey, out_dkey_u64, sizeof(uint64_t));
       if (otype == DAOS_OT_MULTI_UINT64) {
@@ -1568,16 +1476,19 @@ struct DaosAccesser::Impl {
   DaosMode mode{DaosMode::kArray};
   DaosDkeyMode dkey_mode{DaosDkeyMode::kIndependent};
   DaosIodType iod_type{DaosIodType::kArray};
-  enum daos_otype_t otype{DAOS_OT_MULTI_HASHED};
+  enum daos_otype_t otype { DAOS_OT_MULTI_HASHED };
   DaosAkeyEncoding akey_encoding{DaosAkeyEncoding::kString};
   size_t dkey_slice{kDkeySlice};
 
   std::shared_ptr<DaosRuntime::PoolConn> pool_conn;
   std::shared_ptr<DaosRuntime::ContConn> cont_conn;
+  std::shared_ptr<DaosRuntime::ContHdlLease> active_cont_lease;
+  uint64_t active_pool_gen{0};
+  uint64_t active_cont_gen{0};
   std::mutex reconnect_mu;
   std::mutex reconnect_bg_mu;
   std::thread reconnect_bg_thread;
-  bool reconnect_in_progress{false};
+  std::atomic<bool> reconnect_in_progress{false};
   mutable std::shared_mutex shard_mu;
   std::atomic<uint64_t> reconnect_gen{1};
 
@@ -1603,26 +1514,52 @@ struct DaosAccesser::Impl {
   std::atomic<uint32_t> thread_seed{0};
 };
 
-bool DaosAccesser::Impl::OpenLocalShardTables() {
+bool DaosAccesser::Impl::OpenLocalShardTables(
+    std::shared_ptr<DaosRuntime::ContHdlLease>* out_retired) {
+  // 1) Strictly close every child oh opened from the previous coh BEFORE
+  //    releasing active_cont_lease (so daos_cont_close and daos_pool_disconnect
+  //    never fail with -DER_BUSY in libdaos).
   CloseLocalShardTables();
-  daos_handle_t coh = cont_conn->coh;
+
+  uint64_t new_pgen = 0;
+  uint64_t new_cgen = 0;
+  std::shared_ptr<DaosRuntime::ContHdlLease> new_lease =
+      DaosRuntime::Instance().SnapshotContainerLease(cont_conn, &new_pgen,
+                                                     &new_cgen);
+  std::shared_ptr<DaosRuntime::ContHdlLease> retired_lease =
+      std::move(active_cont_lease);
+  active_cont_lease = std::move(new_lease);
+  active_pool_gen = new_pgen;
+  active_cont_gen = new_cgen;
+  if (out_retired != nullptr) {
+    *out_retired = std::move(retired_lease);
+  } else {
+    retired_lease.reset();
+  }
+
+  const daos_handle_t coh =
+      active_cont_lease ? active_cont_lease->coh : cont_conn->coh;
   if (use_fs_layout) {
     const uint32_t nshards = options.obj_shards;
+    const uint32_t oid_hi_seed = DeriveDaosContainerOidHiSeed(options);
     shard_ohs.assign(nshards, DAOS_HDL_INVAL);
     for (uint32_t s = 0; s < nshards; ++s) {
       daos_obj_id_t oid{};
-      oid.hi = options.fs_id;
+      oid.hi = oid_hi_seed;
       oid.lo = static_cast<uint64_t>(s) + 1;
-      int rc = daos_obj_generate_oid(coh, &oid, otype, rp_oclass_id, 0, 0);
+      int rc = g_daos_ops->obj_generate_oid(coh, &oid, otype, rp_oclass_id, 0,
+                                            0);
       if (rc != 0) {
         LOG(ERROR) << "daos_obj_generate_oid RP shard=" << s
                    << " failed: " << d_errdesc(rc);
+        CloseLocalShardTables();
         return false;
       }
-      rc = daos_obj_open(coh, oid, DAOS_OO_RW, &shard_ohs[s], nullptr);
+      rc = g_daos_ops->obj_open(coh, oid, DAOS_OO_RW, &shard_ohs[s], nullptr);
       if (rc != 0) {
         LOG(ERROR) << "daos_obj_open RP shard=" << s
                    << " failed: " << d_errdesc(rc);
+        CloseLocalShardTables();
         return false;
       }
     }
@@ -1630,18 +1567,22 @@ bool DaosAccesser::Impl::OpenLocalShardTables() {
       ec_shard_ohs.assign(nshards, DAOS_HDL_INVAL);
       for (uint32_t s = 0; s < nshards; ++s) {
         daos_obj_id_t oid{};
-        oid.hi = options.fs_id;
+        oid.hi = oid_hi_seed;
         oid.lo = (1ULL << 32) | (static_cast<uint64_t>(s) + 1);
-        int rc = daos_obj_generate_oid(coh, &oid, otype, ec_oclass_id, 0, 0);
+        int rc = g_daos_ops->obj_generate_oid(coh, &oid, otype, ec_oclass_id, 0,
+                                              0);
         if (rc != 0) {
           LOG(ERROR) << "daos_obj_generate_oid EC shard=" << s
                      << " failed: " << d_errdesc(rc);
+          CloseLocalShardTables();
           return false;
         }
-        rc = daos_obj_open(coh, oid, DAOS_OO_RW, &ec_shard_ohs[s], nullptr);
+        rc = g_daos_ops->obj_open(coh, oid, DAOS_OO_RW, &ec_shard_ohs[s],
+                                  nullptr);
         if (rc != 0) {
           LOG(ERROR) << "daos_obj_open EC shard=" << s
                      << " failed: " << d_errdesc(rc);
+          CloseLocalShardTables();
           return false;
         }
       }
@@ -1656,16 +1597,18 @@ bool DaosAccesser::Impl::OpenLocalShardTables() {
       daos_obj_id_t oid{};
       oid.lo = static_cast<uint64_t>(s) + 1;
       oid.hi = 0;
-      int rc = daos_obj_generate_oid(coh, &oid, otype, oclass, 0, 0);
+      int rc = g_daos_ops->obj_generate_oid(coh, &oid, otype, oclass, 0, 0);
       if (rc != 0) {
         LOG(ERROR) << "daos_obj_generate_oid shard=" << s
                    << " failed: " << d_errdesc(rc);
+        CloseLocalShardTables();
         return false;
       }
-      rc = daos_obj_open(coh, oid, DAOS_OO_RW, &shard_ohs[s], nullptr);
+      rc = g_daos_ops->obj_open(coh, oid, DAOS_OO_RW, &shard_ohs[s], nullptr);
       if (rc != 0) {
         LOG(ERROR) << "daos_obj_open shard=" << s
                    << " failed: " << d_errdesc(rc);
+        CloseLocalShardTables();
         return false;
       }
     }
@@ -1676,14 +1619,14 @@ bool DaosAccesser::Impl::OpenLocalShardTables() {
 void DaosAccesser::Impl::CloseLocalShardTables() {
   for (auto& oh : ec_shard_ohs) {
     if (!daos_handle_is_inval(oh)) {
-      daos_obj_close(oh, nullptr);
+      g_daos_ops->obj_close(oh, nullptr);
       oh = DAOS_HDL_INVAL;
     }
   }
   ec_shard_ohs.clear();
   for (auto& oh : shard_ohs) {
     if (!daos_handle_is_inval(oh)) {
-      daos_obj_close(oh, nullptr);
+      g_daos_ops->obj_close(oh, nullptr);
       oh = DAOS_HDL_INVAL;
     }
   }
@@ -1697,21 +1640,36 @@ void DaosAccesser::Impl::MaybeReconnectOnStale(int rc, uint64_t seen_gen) {
       seen_gen != reconnect_gen.load(std::memory_order_acquire)) {
     return;
   }
+  uint64_t expected_pgen = 0;
+  uint64_t expected_cgen = 0;
+  {
+    std::shared_lock<std::shared_mutex> rlock(shard_mu);
+    expected_pgen = active_pool_gen;
+    expected_cgen = active_cont_gen;
+  }
   LOG(WARNING) << "DAOS handle stale (" << d_errdesc(rc)
                << "), attempting pool/container reconnect...";
-  int rrc = DaosRuntime::Instance().ReconnectHandles(pool_conn, cont_conn);
+  int rrc = DaosRuntime::Instance().ReconnectHandles(
+      pool_conn, cont_conn, expected_pgen, expected_cgen);
   if (rrc != 0) {
     LOG(ERROR) << "DAOS reconnect failed: " << d_errdesc(rrc);
     return;
   }
-  std::unique_lock<std::shared_mutex> wlock(shard_mu);
-  if (!OpenLocalShardTables()) {
-    LOG(ERROR) << "DAOS shard handle reopen after reconnect failed";
-  } else {
-    reconnect_gen.fetch_add(1, std::memory_order_release);
-    LOG(INFO) << "DAOS handle reconnect succeeded for container="
-              << options.EffectiveContainer();
+  std::shared_ptr<DaosRuntime::ContHdlLease> retired_lease;
+  {
+    std::unique_lock<std::shared_mutex> wlock(shard_mu);
+    if (!OpenLocalShardTables(&retired_lease)) {
+      LOG(ERROR) << "DAOS shard handle reopen after reconnect failed";
+    } else {
+      reconnect_gen.fetch_add(1, std::memory_order_release);
+      LOG(INFO) << "DAOS handle reconnect succeeded for container="
+                << options.EffectiveContainer();
+    }
   }
+  // Drop retired_lease outside shard_mu so daos_cont_close(old_coh) and
+  // daos_pool_disconnect(old_poh) run strictly after all child ohs are closed
+  // without holding shard_mu across network RPCs.
+  retired_lease.reset();
 }
 
 void DaosAccesser::Impl::ScheduleAsyncReconnect(int rc, uint64_t seen_gen) {
@@ -1724,18 +1682,19 @@ void DaosAccesser::Impl::ScheduleAsyncReconnect(int rc, uint64_t seen_gen) {
     return;
   }
   std::unique_lock<std::mutex> lock(reconnect_bg_mu, std::try_to_lock);
-  if (!lock.owns_lock() || reconnect_in_progress ||
+  if (!lock.owns_lock() ||
+      reconnect_in_progress.load(std::memory_order_acquire) ||
       closed.load(std::memory_order_acquire)) {
     return;
   }
   if (reconnect_bg_thread.joinable()) {
     reconnect_bg_thread.join();
   }
-  reconnect_in_progress = true;
+  reconnect_in_progress.store(true, std::memory_order_release);
   reconnect_bg_thread = std::thread([this, rc, seen_gen]() {
     MaybeReconnectOnStale(rc, seen_gen);
     std::lock_guard<std::mutex> done_lock(reconnect_bg_mu);
-    reconnect_in_progress = false;
+    reconnect_in_progress.store(false, std::memory_order_release);
   });
 }
 
@@ -1899,7 +1858,8 @@ bool DaosAccesser::Impl::Start() {
     if (options.verify_container_layout) {
       daos_prop_t* sprop = daos_prop_alloc(1);
       sprop->dpp_entries[0].dpe_type = DAOS_PROP_CO_STATUS;
-      if (daos_cont_query(cont_conn->coh, nullptr, sprop, nullptr) == 0) {
+      if (g_daos_ops->cont_query(cont_conn->coh, nullptr, sprop, nullptr) ==
+          0) {
         struct daos_co_status co_st{};
         daos_prop_val_2_co_status(sprop->dpp_entries[0].dpe_val, &co_st);
         if (co_st.dcs_status == DAOS_PROP_CO_UNCLEAN) {
@@ -1912,9 +1872,15 @@ bool DaosAccesser::Impl::Start() {
       }
       daos_prop_free(sprop);
 
-      const std::string layout_key = DaosFsLayoutAttrName(options.fs_id);
+      std::string layout_key = DaosFsLayoutAttrName(options.fs_id);
       std::string attr_json;
       rc = ReadContUserAttr(cont_conn->coh, layout_key.c_str(), &attr_json);
+      if (rc == -DER_NONEXIST) {
+        const std::string legacy_key =
+            LegacyDaosFsLayoutAttrName(options.fs_id);
+        rc = ReadContUserAttr(cont_conn->coh, legacy_key.c_str(), &attr_json);
+        if (rc == 0) layout_key = legacy_key;
+      }
       if (rc != 0) {
         LOG(ERROR) << "Refusing mount: missing container layout attribute '"
                    << layout_key << "' on container "
@@ -1977,9 +1943,9 @@ bool DaosAccesser::Impl::Start() {
   }
 
   const int base_eqs = std::max(1, FLAGS_daos_event_queues);
-  const int nqueues =
-      (use_fs_layout && options.low_power_poll) ? std::min(base_eqs, 2)
-                                                : base_eqs;
+  const int nqueues = (use_fs_layout && options.low_power_poll)
+                          ? std::min(base_eqs, 2)
+                          : base_eqs;
   std::vector<int> allowed_cpus;
   if (FLAGS_daos_pin_pollers && !(use_fs_layout && options.low_power_poll)) {
     allowed_cpus = GetAllowedCpus();
@@ -1997,7 +1963,7 @@ bool DaosAccesser::Impl::Start() {
                           (static_cast<size_t>(i) % allowed_cpus.size()));
       queue->pin_cpu = allowed_cpus[idx];
     }
-    rc = daos_eq_create(&queue->eq);
+    rc = g_daos_ops->eq_create(&queue->eq);
     if (rc != 0) {
       LOG(ERROR) << "daos_eq_create failed: " << d_errdesc(rc);
       Shutdown();
@@ -2013,8 +1979,7 @@ bool DaosAccesser::Impl::Start() {
               << " pool=" << options.EffectivePool()
               << " container=" << options.EffectiveContainer()
               << " exclusive=" << options.exclusive_container
-              << " otype=" << options.otype
-              << " shards=" << options.obj_shards
+              << " otype=" << options.otype << " shards=" << options.obj_shards
               << " dkey_buckets=" << options.dkey_buckets
               << " rp_oclass=" << options.rp_oclass
               << " ec_oclass=" << (has_ec_table ? options.ec_oclass : "NONE")
@@ -2104,9 +2069,9 @@ void DaosAccesser::Impl::Shutdown() {
   }
   for (auto& queue : queues) {
     if (!daos_handle_is_inval(queue->eq)) {
-      int rc = daos_eq_destroy(queue->eq, 0);
+      int rc = g_daos_ops->eq_destroy(queue->eq, 0);
       if (rc == -DER_BUSY) {
-        rc = daos_eq_destroy(queue->eq, DAOS_EQ_DESTROY_FORCE);
+        rc = g_daos_ops->eq_destroy(queue->eq, DAOS_EQ_DESTROY_FORCE);
       }
       if (rc != 0) {
         LOG(WARNING) << "daos_eq_destroy failed: " << d_errdesc(rc);
@@ -2117,6 +2082,7 @@ void DaosAccesser::Impl::Shutdown() {
   queues.clear();
 
   CloseLocalShardTables();
+  active_cont_lease.reset();
   bucket_dkey_ids.clear();
 
   if (cont_conn) {
@@ -2177,7 +2143,8 @@ Status DaosAccesser::Impl::Put(const std::string& key,
       {
         std::shared_lock<std::shared_mutex> slock(shard_mu);
         seen_gen = reconnect_gen.load(std::memory_order_relaxed);
-        BindShardedKeys(piece_key, size, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
+        BindShardedKeys(piece_key, size, &oh, &dkey, &akey, &dkey_u64,
+                        &akey_u64);
         daos_recx_t recx{0, n};
         daos_iod_t iod{};
         iod.iod_name = akey;
@@ -2193,8 +2160,8 @@ Status DaosAccesser::Impl::Put(const std::string& key,
         }
         InlineSgl piece_sgl;
         piece_sgl.SetPayloadRange(payload, pos, n);
-        rc = daos_obj_update(oh, DAOS_TX_NONE, 0, &dkey, 1, &iod,
-                             &piece_sgl.sgl, nullptr);
+        rc = g_daos_ops->obj_update(oh, DAOS_TX_NONE, 0, &dkey, 1, &iod,
+                                    &piece_sgl.sgl, nullptr);
       }
       if (rc != 0) {
         MaybeReconnectOnStale(rc, seen_gen);
@@ -2249,9 +2216,9 @@ Status DaosAccesser::Impl::Get(const std::string& key, std::string* data) {
         BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
         if (iod_type == DaosIodType::kArray) {
           daos_recx_t max_recx{};
-          rc = daos_obj_query_key(oh, DAOS_TX_NONE,
-                                  DAOS_GET_MAX | DAOS_GET_RECX, &dkey, &akey,
-                                  &max_recx, nullptr);
+          rc = g_daos_ops->obj_query_key(oh, DAOS_TX_NONE,
+                                         DAOS_GET_MAX | DAOS_GET_RECX, &dkey,
+                                         &akey, &max_recx, nullptr);
           if (rc == 0) {
             size = max_recx.rx_idx + max_recx.rx_nr;
           }
@@ -2262,8 +2229,8 @@ Status DaosAccesser::Impl::Get(const std::string& key, std::string* data) {
           qiod.iod_size = DAOS_REC_ANY;
           qiod.iod_nr = 1;
           qiod.iod_recxs = nullptr;
-          rc = daos_obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &qiod, nullptr,
-                              nullptr, nullptr);
+          rc = g_daos_ops->obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &qiod,
+                                     nullptr, nullptr, nullptr);
           if (rc == 0) {
             size = qiod.iod_size;
           }
@@ -2305,8 +2272,8 @@ Status DaosAccesser::Impl::Get(const std::string& key, std::string* data) {
           iod.iod_size = size;
           iod.iod_recxs = nullptr;
         }
-        rc = daos_obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &iod, &sgl_buf.sgl,
-                            nullptr, nullptr);
+        rc = g_daos_ops->obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &iod,
+                                   &sgl_buf.sgl, nullptr, nullptr);
       }
       if (rc != 0) {
         MaybeReconnectOnStale(rc, seen_gen);
@@ -2403,8 +2370,8 @@ Status DaosAccesser::Impl::Range(const std::string& key, off_t offset,
         iod.iod_recxs = &recx;
         InlineSgl piece_sgl;
         piece_sgl.SetSingleBuffer(dst, n);
-        int rc = daos_obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &iod,
-                                &piece_sgl.sgl, nullptr, nullptr);
+        int rc = g_daos_ops->obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &iod,
+                                       &piece_sgl.sgl, nullptr, nullptr);
         slock.unlock();
         if (rc != 0) {
           MaybeReconnectOnStale(rc, seen_gen);
@@ -2533,11 +2500,13 @@ Status DaosAccesser::Impl::Delete(const std::string& key) {
         std::shared_lock<std::shared_mutex> slock(shard_mu);
         seen_gen = reconnect_gen.load(std::memory_order_relaxed);
         BindShardedKeys(piece_key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
-        if (dkey_mode == DaosDkeyMode::kIndependent) {
-          rc = daos_obj_punch_dkeys(oh, DAOS_TX_NONE, 0, 1, &dkey, nullptr);
+        if (dkey_mode == DaosDkeyMode::kIndependent ||
+            (use_fs_layout && (dkey_u64 >> 63) != 0)) {
+          rc = g_daos_ops->obj_punch_dkeys(oh, DAOS_TX_NONE, 0, 1, &dkey,
+                                           nullptr);
         } else {
-          rc = daos_obj_punch_akeys(oh, DAOS_TX_NONE, 0, &dkey, 1, &akey,
-                                    nullptr);
+          rc = g_daos_ops->obj_punch_akeys(oh, DAOS_TX_NONE, 0, &dkey, 1, &akey,
+                                           nullptr);
         }
       }
       if (rc == -DER_NONEXIST) {
@@ -2580,9 +2549,9 @@ bool DaosAccesser::Impl::BlockExist(const std::string& key) {
     BindShardedKeys(key, 0, &oh, &dkey, &akey, &dkey_u64, &akey_u64);
     if (iod_type == DaosIodType::kArray) {
       daos_recx_t recx{};
-      int rc = daos_obj_query_key(oh, DAOS_TX_NONE,
-                                  DAOS_GET_MAX | DAOS_GET_RECX, &dkey, &akey,
-                                  &recx, nullptr);
+      int rc = g_daos_ops->obj_query_key(oh, DAOS_TX_NONE,
+                                         DAOS_GET_MAX | DAOS_GET_RECX, &dkey,
+                                         &akey, &recx, nullptr);
       return rc == 0 && recx.rx_nr > 0;
     }
     daos_iod_t qiod{};
@@ -2591,8 +2560,8 @@ bool DaosAccesser::Impl::BlockExist(const std::string& key) {
     qiod.iod_size = DAOS_REC_ANY;
     qiod.iod_nr = 1;
     qiod.iod_recxs = nullptr;
-    int rc = daos_obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &qiod, nullptr,
-                            nullptr, nullptr);
+    int rc = g_daos_ops->obj_fetch(oh, DAOS_TX_NONE, 0, &dkey, 1, &qiod,
+                                   nullptr, nullptr, nullptr);
     return rc == 0 && qiod.iod_size > 0;
   }
 
@@ -2691,8 +2660,8 @@ void DaosAccesser::Impl::CompleteCallback(Op* op, int rc) {
 
 bool DaosAccesser::Impl::TryScheduleRetryOnReactor(Queue* queue, Op* op, int rc,
                                                    bool count_inflight) {
-  if (rc >= 0 || op->max_retries == 0 || op->retry_attempt >= op->max_retries ||
-      op->fanout || closed.load(std::memory_order_relaxed) ||
+  if (rc >= 0 || op->max_retries == 0 || op->fanout ||
+      closed.load(std::memory_order_relaxed) ||
       queue->stop.load(std::memory_order_relaxed)) {
     return false;
   }
@@ -2705,19 +2674,45 @@ bool DaosAccesser::Impl::TryScheduleRetryOnReactor(Queue* queue, Op* op, int rc,
     return false;
   }
 
+  const uint64_t now_ns = SteadyNowNs();
+  if (op->first_retry_ns == 0) {
+    op->first_retry_ns = now_ns;
+  }
+  // When a local handle is evicted (-DER_NO_HDL / -DER_EXCLUDED, e.g. on
+  // daos_agent restart or rank exclusion), libdaos fails immediately in 0ms
+  // while background ReconnectHandles + reopening 2*N shard ohs takes ~0.9-1.4s
+  // (longer than 10 linear Get backoffs = 0.55s). Keep the op alive on the
+  // non-blocking retry heap within daos_stale_reconnect_wait_ms without burning
+  // retry_attempt against the dead handle generation.
+  const uint64_t stale_budget_ns =
+      static_cast<uint64_t>(FLAGS_daos_stale_reconnect_wait_ms) * 1000000ULL;
+  const bool stale_wait_active =
+      IsStaleHandleError(rc) && stale_budget_ns > 0 &&
+      (now_ns - op->first_retry_ns) < stale_budget_ns;
+  const bool awaiting_new_gen =
+      stale_wait_active &&
+      (reconnect_in_progress.load(std::memory_order_acquire) ||
+       op->seen_gen != reconnect_gen.load(std::memory_order_acquire));
+
+  if (!stale_wait_active && op->retry_attempt >= op->max_retries) {
+    return false;
+  }
+
   if (op->owns_oh) {
     CloseArray(&op->oh);
     op->owns_oh = false;
   }
   if (op->ev_live) {
-    daos_event_fini(&op->ev);
+    g_daos_ops->event_fini(&op->ev);
     op->ev_live = false;
   }
   if (count_inflight) {
     --queue->inflight;
   }
 
-  ++op->retry_attempt;
+  if (!awaiting_new_gen || op->retry_attempt == 0) {
+    ++op->retry_attempt;
+  }
   switch (op->kind) {
     case OpKind::kPut:
       op->phase = Phase::kWrite;
@@ -2749,9 +2744,18 @@ bool DaosAccesser::Impl::TryScheduleRetryOnReactor(Queue* queue, Op* op, int rc,
       return false;
   }
 
-  const uint64_t backoff_ns =
-      ComputeDirectRetryBackoffNs(op->retry_attempt, op->kind == OpKind::kPut);
-  op->retry_at_ns = SteadyNowNs() + backoff_ns;
+  constexpr uint64_t kReconnectPollNs = 50ULL * 1000000ULL;   // 50ms
+  constexpr uint64_t kNewGenReadyNs = 2ULL * 1000000ULL;      // 2ms
+  uint64_t backoff_ns = 0;
+  if (awaiting_new_gen) {
+    backoff_ns = (op->seen_gen != reconnect_gen.load(std::memory_order_acquire))
+                     ? kNewGenReadyNs
+                     : kReconnectPollNs;
+  } else {
+    backoff_ns = ComputeDirectRetryBackoffNs(op->retry_attempt,
+                                             op->kind == OpKind::kPut);
+  }
+  op->retry_at_ns = now_ns + backoff_ns;
   queue->PushRetry(op);
   return true;
 }
@@ -2772,7 +2776,7 @@ void DaosAccesser::Impl::Finish(Queue* queue, Op* op, int rc,
     op->owns_oh = false;
   }
   if (op->ev_live) {
-    daos_event_fini(&op->ev);
+    g_daos_ops->event_fini(&op->ev);
     op->ev_live = false;
   }
   const uint64_t t_after_fini = profile ? SteadyNowNs() : 0;
@@ -2813,12 +2817,12 @@ void DaosAccesser::Impl::Finish(Queue* queue, Op* op, int rc,
 
 int DaosAccesser::Impl::Rearm(Queue* queue, Op* op) {
   if (op->ev_live) {
-    int rc = daos_event_fini(&op->ev);
+    int rc = g_daos_ops->event_fini(&op->ev);
     op->ev_live = false;
     if (rc != 0) return rc;
   }
   std::memset(&op->ev, 0, sizeof(op->ev));
-  int rc = daos_event_init(&op->ev, queue->eq, nullptr);
+  int rc = g_daos_ops->event_init(&op->ev, queue->eq, nullptr);
   if (rc == 0) op->ev_live = true;
   return rc;
 }
@@ -2827,21 +2831,23 @@ int DaosAccesser::Impl::Launch(Op* op) {
   if (mode == DaosMode::kShardedObj) {
     switch (op->phase) {
       case Phase::kWrite:
-        return daos_obj_update(op->oh, DAOS_TX_NONE, 0, &op->dkey, 1,
-                               &op->obj_iod, &op->sgl_buf.sgl, &op->ev);
+        return g_daos_ops->obj_update(op->oh, DAOS_TX_NONE, 0, &op->dkey, 1,
+                                      &op->obj_iod, &op->sgl_buf.sgl, &op->ev);
       case Phase::kStat:
-        return daos_obj_fetch(op->oh, DAOS_TX_NONE, 0, &op->dkey, 1,
-                              &op->obj_iod, nullptr, nullptr, &op->ev);
+        return g_daos_ops->obj_fetch(op->oh, DAOS_TX_NONE, 0, &op->dkey, 1,
+                                     &op->obj_iod, nullptr, nullptr, &op->ev);
       case Phase::kRead:
-        return daos_obj_fetch(op->oh, DAOS_TX_NONE, 0, &op->dkey, 1,
-                              &op->obj_iod, &op->sgl_buf.sgl, nullptr, &op->ev);
+        return g_daos_ops->obj_fetch(op->oh, DAOS_TX_NONE, 0, &op->dkey, 1,
+                                     &op->obj_iod, &op->sgl_buf.sgl, nullptr,
+                                     &op->ev);
       case Phase::kDestroy:
-        if (dkey_mode == DaosDkeyMode::kIndependent) {
-          return daos_obj_punch_dkeys(op->oh, DAOS_TX_NONE, 0, 1, &op->dkey,
-                                      &op->ev);
+        if (dkey_mode == DaosDkeyMode::kIndependent ||
+            (use_fs_layout && (op->dkey_u64 >> 63) != 0)) {
+          return g_daos_ops->obj_punch_dkeys(op->oh, DAOS_TX_NONE, 0, 1,
+                                             &op->dkey, &op->ev);
         }
-        return daos_obj_punch_akeys(op->oh, DAOS_TX_NONE, 0, &op->dkey, 1,
-                                    &op->akey, &op->ev);
+        return g_daos_ops->obj_punch_akeys(op->oh, DAOS_TX_NONE, 0, &op->dkey,
+                                           1, &op->akey, &op->ev);
       case Phase::kTruncate:
         return -DER_INVAL;
     }
@@ -2916,7 +2922,7 @@ void DaosAccesser::Impl::StartOpOnReactor(Queue* queue, Op* op) {
   }
 
   std::memset(&op->ev, 0, sizeof(op->ev));
-  rc = daos_event_init(&op->ev, queue->eq, nullptr);
+  rc = g_daos_ops->event_init(&op->ev, queue->eq, nullptr);
   if (rc != 0) {
     Finish(queue, op, rc, /*count_inflight=*/false);
     return;
@@ -2993,10 +2999,10 @@ void DaosAccesser::Impl::OnEvent(Queue* queue, Op* op) {
               Finish(queue, op, -DER_IO, true);
               return;
             }
-            std::memcpy(op->user_dst,
-                        op->bounce_buf.data() +
-                            static_cast<size_t>(op->slice_off),
-                        static_cast<size_t>(op->slice_len));
+            std::memcpy(
+                op->user_dst,
+                op->bounce_buf.data() + static_cast<size_t>(op->slice_off),
+                static_cast<size_t>(op->slice_len));
           } else if (op->obj_iod.iod_size < op->slice_len) {
             Finish(queue, op, -DER_IO, true);
             return;
@@ -3130,8 +3136,8 @@ void DaosAccesser::Impl::ReactorLoop(Queue* queue) {
     if (queue->inflight > 0) {
       if (profile) ++queue->prof_polls;
       const int64_t timeout = poll_busy ? DAOS_EQ_NOWAIT : 1000;
-      int n = daos_eq_poll(queue->eq, /*wait_running=*/1, timeout, kBatch,
-                           events);
+      int n = g_daos_ops->eq_poll(queue->eq, /*wait_running=*/1, timeout,
+                                  kBatch, events);
       if (n > 0) {
         const uint64_t t_polled = profile ? SteadyNowNs() : 0;
         if (profile) ++queue->prof_poll_hits;
@@ -3316,8 +3322,7 @@ void DaosAccesser::AsyncPut(const std::string& key,
     auto fan = std::make_shared<Impl::Op::SliceFanout>();
     fan->kind = Impl::OpKind::kPut;
     fan->put = std::move(context);
-    const int pieces =
-        static_cast<int>((put_size + slice_cfg - 1) / slice_cfg);
+    const int pieces = static_cast<int>((put_size + slice_cfg - 1) / slice_cfg);
     fan->remaining.store(pieces, std::memory_order_relaxed);
     for (int piece = 0; piece < pieces; ++piece) {
       const size_t off = static_cast<size_t>(piece) * slice_cfg;

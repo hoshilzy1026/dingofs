@@ -31,6 +31,18 @@
 #include "common/blockaccess/block_accesser.h"
 #include "common/blockaccess/daos/daos_accesser.h"
 #include "common/blockaccess/daos/daos_common.h"
+#ifdef DINGOFS_WITH_LIBDAOS
+#include <gflags/gflags.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <thread>
+#include "common/blockaccess/daos/daos_test_hooks.h"
+#endif
 
 namespace dingofs {
 namespace blockaccess {
@@ -174,7 +186,9 @@ TEST(DaosLayoutTest, SerializesAndVerifiesContainerAttrDetectingAnyDrift) {
   std::string err;
   ASSERT_TRUE(NormalizeAndValidateDaosLayout(&base, &err)) << err;
 
-  EXPECT_EQ(DaosFsLayoutAttrName(101), "dingofs.fs.101.layout");
+  EXPECT_EQ(DaosFsLayoutAttrName(101), "dingofs.fs.layout");
+  EXPECT_EQ(DaosFsLayoutAttrName(), "dingofs.fs.layout");
+  EXPECT_EQ(LegacyDaosFsLayoutAttrName(101), "dingofs.fs.101.layout");
   const std::string json = SerializeDaosLayoutAttr(base);
   EXPECT_TRUE(VerifyDaosLayoutAttrJson(json, base, &err)) << err;
 
@@ -198,6 +212,29 @@ TEST(DaosLayoutTest, SerializesAndVerifiesContainerAttrDetectingAnyDrift) {
   expect_drift([](DaosOptions* o) { o->full_stripe_bytes = 524288; });
 
   EXPECT_FALSE(VerifyDaosLayoutAttrJson("{broken_json", base, &err));
+}
+
+TEST(DaosAddressingTest, DerivesDeterministicOidHiSeedFromContainerUuid) {
+  DaosOptions c1;
+  c1.fs_id = 10001;
+  c1.container_uuid = "3f8a9c12-4b7e-4d1a-9e2b-112233445566";
+
+  DaosOptions c1_upper = c1;
+  c1_upper.fs_id = 99999;  // fs_id does NOT affect oid.hi seed
+  c1_upper.container_uuid = "3F8A9C12-4B7E-4D1A-9E2B-112233445566";
+
+  DaosOptions c2;
+  c2.fs_id = 10001;  // Same fs_id (e.g. second independent MDS cluster)
+  c2.container_uuid = "7a1bc234-89ef-4012-a345-6789abcdef01";
+
+  const uint32_t s1 = DeriveDaosContainerOidHiSeed(c1);
+  const uint32_t s1_up = DeriveDaosContainerOidHiSeed(c1_upper);
+  const uint32_t s2 = DeriveDaosContainerOidHiSeed(c2);
+
+  EXPECT_NE(s1, 0u);
+  EXPECT_NE(s2, 0u);
+  EXPECT_EQ(s1, s1_up);
+  EXPECT_NE(s1, s2);
 }
 
 TEST(DaosAddressingTest, BitPacks64BitAkeyWithDomainSeparationAndZeroCollision) {
@@ -312,18 +349,43 @@ TEST(DaosAddressingTest, DualRedundancyAndPutGetDeleteRoutingConsistency) {
   EXPECT_EQ(tk_put.bucket_index, tk_get.bucket_index);
   EXPECT_EQ(tk_put.akey_u64, tk_get.akey_u64);
 
+  // Three-tier dkey/akey boundary verification:
+  // 1) < 64 KiB -> bucketed dkey [1..M], akey = packed_id, RP table;
+  // 2) [64 KiB, 256 KiB) -> independent dkey (1<<63)|packed_id, akey = 1, RP;
+  // 3) >= 256 KiB -> independent dkey (1<<63)|packed_id, akey = 1, EC.
+  const auto r_4k = RouteDaosBlockKey(BlockKey(5001, 0, 4096).StoreKey(), 0, opts);
+  EXPECT_EQ(r_4k.dkey_u64, r_4k.bucket_index + 1);
+  EXPECT_EQ(r_4k.dkey_u64 >> 63, 0u);
+  EXPECT_EQ(r_4k.akey_u64, (5001ULL << 20) | 0ULL);
+  EXPECT_FALSE(r_4k.use_ec);
+
+  const auto r_64k = RouteDaosBlockKey(BlockKey(5001, 2, 65536).StoreKey(), 0, opts);
+  EXPECT_EQ(r_64k.dkey_u64, (1ULL << 63) | ((5001ULL << 20) | 2ULL));
+  EXPECT_EQ(r_64k.akey_u64, 1ULL);
+  EXPECT_FALSE(r_64k.use_ec);
+
+  EXPECT_EQ(put_route.dkey_u64, (1ULL << 63) | ((5002ULL << 20) | 1ULL));
+  EXPECT_EQ(put_route.akey_u64, 1ULL);
+
   // Distribution across all 64 OID shards and 16 dkey buckets (1..16).
   std::vector<uint32_t> shard_hits(opts.obj_shards, 0);
   std::vector<uint32_t> bucket_hits(opts.dkey_buckets, 0);
   for (uint64_t sid = 1; sid <= 4096; ++sid) {
     for (uint32_t idx = 0; idx < 4; ++idx) {
-      BlockKey k(sid, idx, 4194304);
-      const auto r = RouteDaosBlockKey(k.StoreKey(), 0, opts);
-      ASSERT_LT(r.shard_index, opts.obj_shards);
-      ASSERT_LT(r.bucket_index, opts.dkey_buckets);
-      EXPECT_EQ(r.dkey_u64, r.bucket_index + 1);
-      ++shard_hits[r.shard_index];
-      ++bucket_hits[r.bucket_index];
+      BlockKey k_small(sid, idx, 4096);
+      const auto r_small = RouteDaosBlockKey(k_small.StoreKey(), 0, opts);
+      ASSERT_LT(r_small.shard_index, opts.obj_shards);
+      ASSERT_LT(r_small.bucket_index, opts.dkey_buckets);
+      EXPECT_EQ(r_small.dkey_u64, r_small.bucket_index + 1);
+
+      BlockKey k_large(sid, idx, 4194304);
+      const auto r_large = RouteDaosBlockKey(k_large.StoreKey(), 0, opts);
+      EXPECT_EQ(r_large.shard_index, r_small.shard_index);
+      EXPECT_EQ(r_large.dkey_u64, (1ULL << 63) | r_small.akey_u64);
+      EXPECT_EQ(r_large.akey_u64, 1ULL);
+
+      ++shard_hits[r_small.shard_index];
+      ++bucket_hits[r_small.bucket_index];
     }
   }
   for (uint32_t c : shard_hits) {
@@ -571,6 +633,810 @@ TEST(DaosAccesserUnitTest, DirectPassthroughRetryClassificationAndBackoff) {
   EXPECT_FALSE(del_ctx.backend_retried);
   EXPECT_EQ(FLAGS_daos_max_inflight_per_eq, 512);
 }
+
+#ifdef DINGOFS_WITH_LIBDAOS
+namespace {
+
+// Thread-safe fake libdaos harness that enforces libdaos's real handle
+// hierarchy invariants:
+// - cont_close(coh) fails with -DER_BUSY if any child oh is still open;
+// - pool_disconnect(poh) fails with -DER_BUSY if any child coh is still open;
+// - fini() fails with -DER_BUSY if any eqh or poh is still open.
+// Also supports handle eviction (-DER_NO_HDL, simulating daos_agent restart)
+// and configurable reconnect latency.
+struct FakeDaosCluster {
+  struct PoolRec {
+    std::string name;
+    bool evicted{false};
+    int open_cohs{0};
+  };
+  struct ContRec {
+    uint64_t parent_poh{0};
+    std::string name;
+    bool evicted{false};
+    int open_ohs{0};
+  };
+  struct ObjRec {
+    uint64_t parent_coh{0};
+  };
+  struct EqRec {
+    std::deque<daos_event_t*> ready;
+  };
+
+  std::mutex mu;
+  std::condition_variable eq_cv;
+  uint64_t next_cookie{0x1000};
+  int init_refs{0};
+  int pool_connect_calls{0};
+  int cont_create_calls{0};
+  int cont_destroy_calls{0};
+  int cont_open_calls{0};
+  int busy_violations{0};
+  int reconnect_delay_ms{0};
+  bool fail_reconnect{false};
+  bool has_connected_once{false};
+  uint32_t next_uuid_seq{1};
+
+  std::map<uint64_t, PoolRec> pools;
+  std::map<uint64_t, ContRec> conts;
+  std::map<std::string, std::map<std::string, std::string>> persisted_cont_attrs;
+  std::vector<uint64_t> generated_oid_his;
+  std::map<uint64_t, ObjRec> objs;
+  std::map<uint64_t, EqRec> eqs;
+  std::map<daos_event_t*, uint64_t> ev_to_eq;
+  std::string stored_payload{"hello-after-reconnect"};
+
+  static FakeDaosCluster*& Current() {
+    static FakeDaosCluster* inst = nullptr;
+    return inst;
+  }
+
+  void EvictAllOpenHandles() {
+    std::lock_guard<std::mutex> lock(mu);
+    for (auto& [_, p] : pools) p.evicted = true;
+    for (auto& [_, c] : conts) c.evicted = true;
+  }
+
+  bool IsObjEvictedLocked(uint64_t oh_cookie) const {
+    auto oit = objs.find(oh_cookie);
+    if (oit == objs.end()) return true;
+    auto cit = conts.find(oit->second.parent_coh);
+    if (cit == conts.end() || cit->second.evicted) return true;
+    auto pit = pools.find(cit->second.parent_poh);
+    if (pit == pools.end() || pit->second.evicted) return true;
+    return false;
+  }
+
+  void CompleteEventLocked(daos_event_t* ev, int rc) {
+    if (ev == nullptr) return;
+    ev->ev_error = rc;
+    auto it = ev_to_eq.find(ev);
+    if (it != ev_to_eq.end()) {
+      auto eq_it = eqs.find(it->second);
+      if (eq_it != eqs.end()) {
+        eq_it->second.ready.push_back(ev);
+        eq_cv.notify_all();
+      }
+    }
+  }
+
+  static int Init() {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    ++c->init_refs;
+    return 0;
+  }
+
+  static int Fini() {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    if (c->init_refs <= 0) return -DER_UNINIT;
+    if (c->init_refs == 1 && (!c->eqs.empty() || !c->pools.empty())) {
+      ++c->busy_violations;
+      return -DER_BUSY;
+    }
+    --c->init_refs;
+    return 0;
+  }
+
+  static int PoolConnect(const char* pool, const char*, unsigned int,
+                         daos_handle_t* poh, daos_pool_info_t* info,
+                         daos_event_t*) {
+    auto* c = Current();
+    int delay_ms = 0;
+    {
+      std::lock_guard<std::mutex> lock(c->mu);
+      if (c->has_connected_once) {
+        if (c->fail_reconnect) return -DER_NO_HDL;
+        delay_ms = c->reconnect_delay_ms;
+      }
+      c->has_connected_once = true;
+    }
+    if (delay_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+    }
+    std::lock_guard<std::mutex> lock(c->mu);
+    if (c->fail_reconnect) return -DER_NO_HDL;
+    ++c->pool_connect_calls;
+    const uint64_t cookie = ++c->next_cookie;
+    c->pools[cookie] = PoolRec{.name = pool ? pool : ""};
+    poh->cookie = cookie;
+    if (info != nullptr) {
+      std::memset(info->pi_uuid, 0, sizeof(uuid_t));
+      const std::string pname = pool ? pool : "";
+      for (size_t i = 0; i < pname.size() && i < sizeof(uuid_t); ++i) {
+        info->pi_uuid[i] = static_cast<unsigned char>(pname[i]);
+      }
+      info->pi_uuid[15] = 0x5A;
+    }
+    return 0;
+  }
+
+  static int PoolDisconnect(daos_handle_t poh, daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->pools.find(poh.cookie);
+    if (it == c->pools.end()) return -DER_NO_HDL;
+    if (it->second.open_cohs != 0) {
+      ++c->busy_violations;
+      return -DER_BUSY;
+    }
+    c->pools.erase(it);
+    return 0;
+  }
+
+  static int PoolQuery(daos_handle_t poh, d_rank_list_t**,
+                       daos_pool_info_t* info, daos_prop_t*, daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->pools.find(poh.cookie);
+    if (it == c->pools.end() || it->second.evicted) return -DER_NO_HDL;
+    if (info != nullptr) {
+      info->pi_ntargets = 16;
+      info->pi_space.ps_space.s_total[DAOS_MEDIA_NVME] = 100ULL << 30;
+      info->pi_space.ps_space.s_free[DAOS_MEDIA_NVME] = 80ULL << 30;
+    }
+    return 0;
+  }
+
+  static int ContCreate(daos_handle_t poh, uuid_t* cuuid, daos_prop_t* prop,
+                        daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto pit = c->pools.find(poh.cookie);
+    if (pit == c->pools.end() || pit->second.evicted) return -DER_NO_HDL;
+    // Verify unlabeled creation: DAOS_PROP_CO_LABEL must NOT be present.
+    if (prop != nullptr) {
+      for (uint32_t i = 0; i < prop->dpp_nr; ++i) {
+        if (prop->dpp_entries[i].dpe_type == DAOS_PROP_CO_LABEL) {
+          return -DER_INVAL;
+        }
+      }
+    }
+    ++c->cont_create_calls;
+    const uint32_t seq = c->next_uuid_seq++;
+    std::memset(*cuuid, 0, sizeof(uuid_t));
+    (*cuuid)[0] = 0x3f;
+    (*cuuid)[1] = 0x8a;
+    (*cuuid)[6] = 0x40;
+    (*cuuid)[8] = 0x80;
+    (*cuuid)[12] = static_cast<unsigned char>((seq >> 24) & 0xff);
+    (*cuuid)[13] = static_cast<unsigned char>((seq >> 16) & 0xff);
+    (*cuuid)[14] = static_cast<unsigned char>((seq >> 8) & 0xff);
+    (*cuuid)[15] = static_cast<unsigned char>(seq & 0xff);
+    char uuid_buf[37];
+    std::snprintf(
+        uuid_buf, sizeof(uuid_buf),
+        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        (*cuuid)[0], (*cuuid)[1], (*cuuid)[2], (*cuuid)[3], (*cuuid)[4],
+        (*cuuid)[5], (*cuuid)[6], (*cuuid)[7], (*cuuid)[8], (*cuuid)[9],
+        (*cuuid)[10], (*cuuid)[11], (*cuuid)[12], (*cuuid)[13], (*cuuid)[14],
+        (*cuuid)[15]);
+    c->persisted_cont_attrs[uuid_buf] = {};
+    return 0;
+  }
+
+  static int ContDestroy(daos_handle_t poh, const char* cont, int,
+                         daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto pit = c->pools.find(poh.cookie);
+    if (pit == c->pools.end() || pit->second.evicted) return -DER_NO_HDL;
+    ++c->cont_destroy_calls;
+    auto ait = c->persisted_cont_attrs.find(cont ? cont : "");
+    if (ait == c->persisted_cont_attrs.end()) return -DER_NONEXIST;
+    c->persisted_cont_attrs.erase(ait);
+    return 0;
+  }
+
+  static int ContOpen(daos_handle_t poh, const char* cont, unsigned int,
+                      daos_handle_t* coh, daos_cont_info_t* info,
+                      daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto pit = c->pools.find(poh.cookie);
+    if (pit == c->pools.end() || pit->second.evicted) return -DER_NO_HDL;
+    ++c->cont_open_calls;
+    ++pit->second.open_cohs;
+    const uint64_t cookie = ++c->next_cookie;
+    c->conts[cookie] =
+        ContRec{.parent_poh = poh.cookie, .name = cont ? cont : ""};
+    coh->cookie = cookie;
+    if (info != nullptr) {
+      std::memset(info->ci_uuid, 0, sizeof(uuid_t));
+      const std::string cname = cont ? cont : "";
+      for (size_t i = 0; i < cname.size() && i < sizeof(uuid_t); ++i) {
+        info->ci_uuid[i] = static_cast<unsigned char>(cname[i]);
+      }
+      info->ci_uuid[15] = 0xA5;
+    }
+    return 0;
+  }
+
+  static int ContClose(daos_handle_t coh, daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->conts.find(coh.cookie);
+    if (it == c->conts.end()) return -DER_NO_HDL;
+    if (it->second.open_ohs != 0) {
+      ++c->busy_violations;
+      return -DER_BUSY;
+    }
+    auto pit = c->pools.find(it->second.parent_poh);
+    if (pit != c->pools.end()) {
+      --pit->second.open_cohs;
+    }
+    c->conts.erase(it);
+    return 0;
+  }
+
+  static int ContQuery(daos_handle_t coh, daos_cont_info_t*, daos_prop_t*,
+                       daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->conts.find(coh.cookie);
+    if (it == c->conts.end() || it->second.evicted) return -DER_NO_HDL;
+    return 0;
+  }
+
+  static int ContSetAttr(daos_handle_t coh, int n, char const* const names[],
+                         void const* const values[], size_t const sizes[],
+                         daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->conts.find(coh.cookie);
+    if (it == c->conts.end() || it->second.evicted) return -DER_NO_HDL;
+    auto& kv = c->persisted_cont_attrs[it->second.name];
+    for (int i = 0; i < n; ++i) {
+      kv[names[i]] =
+          std::string(static_cast<const char*>(values[i]), sizes[i]);
+    }
+    return 0;
+  }
+
+  static int ContGetAttr(daos_handle_t coh, int n, char const* const names[],
+                         void* const buffers[], size_t sizes[], daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->conts.find(coh.cookie);
+    if (it == c->conts.end() || it->second.evicted) return -DER_NO_HDL;
+    auto ait = c->persisted_cont_attrs.find(it->second.name);
+    if (ait == c->persisted_cont_attrs.end()) return -DER_NONEXIST;
+    for (int i = 0; i < n; ++i) {
+      auto vit = ait->second.find(names[i]);
+      if (vit == ait->second.end()) return -DER_NONEXIST;
+      if (buffers != nullptr && buffers[i] != nullptr) {
+        const size_t copy_n = std::min(sizes[i], vit->second.size());
+        std::memcpy(buffers[i], vit->second.data(), copy_n);
+      }
+      sizes[i] = vit->second.size();
+    }
+    return 0;
+  }
+
+  static int ContDelAttr(daos_handle_t coh, int n, char const* const names[],
+                         daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->conts.find(coh.cookie);
+    if (it == c->conts.end() || it->second.evicted) return -DER_NO_HDL;
+    auto ait = c->persisted_cont_attrs.find(it->second.name);
+    if (ait != c->persisted_cont_attrs.end()) {
+      for (int i = 0; i < n; ++i) ait->second.erase(names[i]);
+    }
+    return 0;
+  }
+
+  static int ObjGenerateOid(daos_handle_t coh, daos_obj_id_t* oid,
+                            enum daos_otype_t, daos_oclass_id_t,
+                            daos_oclass_hints_t, uint32_t) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->conts.find(coh.cookie);
+    if (it == c->conts.end()) return -DER_NO_HDL;
+    if (oid != nullptr) c->generated_oid_his.push_back(oid->hi);
+    return 0;
+  }
+
+  static int ObjOpen(daos_handle_t coh, daos_obj_id_t, unsigned int,
+                     daos_handle_t* oh, daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->conts.find(coh.cookie);
+    if (it == c->conts.end()) return -DER_NO_HDL;
+    ++it->second.open_ohs;
+    const uint64_t cookie = ++c->next_cookie;
+    c->objs[cookie] = ObjRec{.parent_coh = coh.cookie};
+    oh->cookie = cookie;
+    return 0;
+  }
+
+  static int ObjClose(daos_handle_t oh, daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    auto it = c->objs.find(oh.cookie);
+    if (it == c->objs.end()) return -DER_NO_HDL;
+    auto cit = c->conts.find(it->second.parent_coh);
+    if (cit != c->conts.end()) {
+      --cit->second.open_ohs;
+    }
+    c->objs.erase(it);
+    return 0;
+  }
+
+  static int ObjUpdate(daos_handle_t oh, daos_handle_t, uint64_t, daos_key_t*,
+                       unsigned int, daos_iod_t*, d_sg_list_t* sgls,
+                       daos_event_t* ev) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    if (c->IsObjEvictedLocked(oh.cookie)) {
+      if (ev != nullptr) {
+        c->CompleteEventLocked(ev, -DER_NO_HDL);
+        return 0;
+      }
+      return -DER_NO_HDL;
+    }
+    if (sgls != nullptr && sgls->sg_nr > 0 && sgls->sg_iovs != nullptr) {
+      c->stored_payload.clear();
+      for (uint32_t i = 0; i < sgls->sg_nr; ++i) {
+        c->stored_payload.append(
+            static_cast<const char*>(sgls->sg_iovs[i].iov_buf),
+            sgls->sg_iovs[i].iov_len);
+      }
+    }
+    if (ev != nullptr) {
+      c->CompleteEventLocked(ev, 0);
+      return 0;
+    }
+    return 0;
+  }
+
+  static int ObjFetch(daos_handle_t oh, daos_handle_t, uint64_t, daos_key_t*,
+                      unsigned int, daos_iod_t* iods, d_sg_list_t* sgls,
+                      daos_iom_t*, daos_event_t* ev) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    if (c->IsObjEvictedLocked(oh.cookie)) {
+      if (ev != nullptr) {
+        c->CompleteEventLocked(ev, -DER_NO_HDL);
+        return 0;
+      }
+      return -DER_NO_HDL;
+    }
+    if (sgls != nullptr && sgls->sg_nr > 0 && sgls->sg_iovs != nullptr &&
+        sgls->sg_iovs[0].iov_buf != nullptr) {
+      const size_t n =
+          std::min(sgls->sg_iovs[0].iov_buf_len, c->stored_payload.size());
+      std::memcpy(sgls->sg_iovs[0].iov_buf, c->stored_payload.data(), n);
+      sgls->sg_iovs[0].iov_len = n;
+      sgls->sg_nr_out = 1;
+      if (iods != nullptr) {
+        iods->iod_size = 1;
+      }
+    }
+    if (ev != nullptr) {
+      c->CompleteEventLocked(ev, 0);
+      return 0;
+    }
+    return 0;
+  }
+
+  static int ObjPunchDkeys(daos_handle_t oh, daos_handle_t, uint64_t,
+                           unsigned int, daos_key_t*, daos_event_t* ev) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    const int rc = c->IsObjEvictedLocked(oh.cookie) ? -DER_NO_HDL : 0;
+    if (ev != nullptr) {
+      c->CompleteEventLocked(ev, rc);
+      return 0;
+    }
+    return rc;
+  }
+
+  static int ObjPunchAkeys(daos_handle_t oh, daos_handle_t, uint64_t,
+                           daos_key_t*, unsigned int, daos_key_t*,
+                           daos_event_t* ev) {
+    return ObjPunchDkeys(oh, DAOS_TX_NONE, 0, 1, nullptr, ev);
+  }
+
+  static int ObjQueryKey(daos_handle_t oh, daos_handle_t, uint64_t, daos_key_t*,
+                         daos_key_t*, daos_recx_t* recx, daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    if (c->IsObjEvictedLocked(oh.cookie)) return -DER_NO_HDL;
+    if (recx != nullptr) {
+      recx->rx_idx = 0;
+      recx->rx_nr = c->stored_payload.size();
+    }
+    return 0;
+  }
+
+  static int EqCreate(daos_handle_t* eqh) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    const uint64_t cookie = ++c->next_cookie;
+    c->eqs[cookie] = EqRec{};
+    eqh->cookie = cookie;
+    return 0;
+  }
+
+  static int EqDestroy(daos_handle_t eqh, int) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    c->eqs.erase(eqh.cookie);
+    return 0;
+  }
+
+  static int EqPoll(daos_handle_t eqh, int, int64_t timeout,
+                    unsigned int nevents, daos_event_t** events) {
+    auto* c = Current();
+    std::unique_lock<std::mutex> lock(c->mu);
+    auto it = c->eqs.find(eqh.cookie);
+    if (it == c->eqs.end()) return -DER_NO_HDL;
+    if (it->second.ready.empty() && timeout != 0) {
+      c->eq_cv.wait_for(lock, std::chrono::milliseconds(1));
+      it = c->eqs.find(eqh.cookie);
+      if (it == c->eqs.end()) return -DER_NO_HDL;
+    }
+    int n = 0;
+    while (n < static_cast<int>(nevents) && !it->second.ready.empty()) {
+      events[n++] = it->second.ready.front();
+      it->second.ready.pop_front();
+    }
+    return n;
+  }
+
+  static int EventInit(daos_event_t* ev, daos_handle_t eqh, daos_event_t*) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    ev->ev_error = 0;
+    c->ev_to_eq[ev] = eqh.cookie;
+    return 0;
+  }
+
+  static int EventFini(daos_event_t* ev) {
+    auto* c = Current();
+    std::lock_guard<std::mutex> lock(c->mu);
+    c->ev_to_eq.erase(ev);
+    return 0;
+  }
+
+  static DaosClientOps MakeOps() {
+    return DaosClientOps{
+        .init = &Init,
+        .fini = &Fini,
+        .pool_connect = &PoolConnect,
+        .pool_disconnect = &PoolDisconnect,
+        .pool_query = &PoolQuery,
+        .cont_create = &ContCreate,
+        .cont_destroy = &ContDestroy,
+        .cont_open = &ContOpen,
+        .cont_close = &ContClose,
+        .cont_query = &ContQuery,
+        .cont_set_attr = &ContSetAttr,
+        .cont_get_attr = &ContGetAttr,
+        .cont_del_attr = &ContDelAttr,
+        .obj_generate_oid = &ObjGenerateOid,
+        .obj_open = &ObjOpen,
+        .obj_close = &ObjClose,
+        .obj_update = &ObjUpdate,
+        .obj_fetch = &ObjFetch,
+        .obj_punch_dkeys = &ObjPunchDkeys,
+        .obj_punch_akeys = &ObjPunchAkeys,
+        .obj_query_key = &ObjQueryKey,
+        .eq_create = &EqCreate,
+        .eq_destroy = &EqDestroy,
+        .eq_poll = &EqPoll,
+        .event_init = &EventInit,
+        .event_fini = &EventFini,
+    };
+  }
+};
+
+DaosOptions MakeTestFsOptions(uint32_t fs_id, const std::string& pool,
+                              const std::string& cont) {
+  DaosOptions opts;
+  opts.use_fs_layout = true;
+  opts.verify_container_layout = false;
+  opts.low_power_poll = true;
+  opts.fs_id = fs_id;
+  opts.fs_name = "ut_fs_" + std::to_string(fs_id);
+  opts.pool = pool;
+  opts.container = cont;
+  opts.obj_shards = 8;
+  opts.dkey_buckets = 4;
+  opts.rp_oclass = "RP_2G1";
+  opts.ec_oclass = "EC_2P1G1";
+  opts.ec_cell_sz = 65536;
+  opts.full_stripe_bytes = 131072;
+  return opts;
+}
+
+}  // namespace
+
+TEST(DaosHotReconnectTest,
+     ClosesHandlesInStrictReverseOrderWithoutBusyOrHandleLeak) {
+  FakeDaosCluster fake;
+  FakeDaosCluster::Current() = &fake;
+  const DaosClientOps ops = FakeDaosCluster::MakeOps();
+  ScopedDaosClientOps guard(&ops);
+
+  {
+    DaosAccesser acc(MakeTestFsOptions(301, "pool_rev", "cont_rev"));
+    ASSERT_TRUE(acc.Init());
+    EXPECT_EQ(fake.pool_connect_calls, 1);
+    EXPECT_EQ(fake.cont_open_calls, 1);
+    EXPECT_EQ(fake.objs.size(), 16u);  // 8 RP + 8 EC shards
+
+    // Simulate daos_agent restart evicting all local pool/container handles.
+    fake.EvictAllOpenHandles();
+
+    // First synchronous Range hits -DER_NO_HDL and triggers MaybeReconnectOnStale.
+    char buf[32]{};
+    Status first = acc.Range("1_0_4096", 0, 5, buf);
+    EXPECT_TRUE(first.IsStale());
+    EXPECT_EQ(fake.busy_violations, 0)
+        << "Evicted coh/poh must be closed strictly AFTER child ohs!";
+    EXPECT_EQ(fake.pools.size(), 1u);
+    EXPECT_EQ(fake.conts.size(), 1u);
+    EXPECT_EQ(fake.objs.size(), 16u);
+
+    // Subsequent I/O succeeds on reconnected handles.
+    const std::string data = "dingo-daos-ok";
+    auto payload = PutPayload::Build({{data.data(), data.size()}});
+    ASSERT_TRUE(acc.Put("1_0_4096", payload).ok());
+    std::string got;
+    ASSERT_TRUE(acc.Get("1_0_4096", &got).ok());
+    EXPECT_EQ(got, data);
+
+    ASSERT_TRUE(acc.Stop());
+  }
+
+  EXPECT_EQ(fake.busy_violations, 0);
+  EXPECT_TRUE(fake.objs.empty());
+  EXPECT_TRUE(fake.conts.empty());
+  EXPECT_TRUE(fake.pools.empty());
+  EXPECT_TRUE(fake.eqs.empty());
+  EXPECT_EQ(fake.init_refs, 0);
+  FakeDaosCluster::Current() = nullptr;
+}
+
+TEST(DaosHotReconnectTest,
+     MultiFsSharedPoolReconnectsPoolOnceAndRetiresOldPoolAfterLastCont) {
+  FakeDaosCluster fake;
+  FakeDaosCluster::Current() = &fake;
+  const DaosClientOps ops = FakeDaosCluster::MakeOps();
+  ScopedDaosClientOps guard(&ops);
+
+  {
+    DaosAccesser fs1(MakeTestFsOptions(401, "shared_pool", "cont_fs1"));
+    DaosAccesser fs2(MakeTestFsOptions(402, "shared_pool", "cont_fs2"));
+    ASSERT_TRUE(fs1.Init());
+    ASSERT_TRUE(fs2.Init());
+    EXPECT_EQ(fake.pool_connect_calls, 1);
+    EXPECT_EQ(fake.cont_open_calls, 2);
+
+    fake.EvictAllOpenHandles();
+
+    // FS1 reconnects first: reconnects pool + cont_fs1, but old_poh MUST stay
+    // alive until FS2 also closes its old ohs and old cont_fs2!
+    char buf[16]{};
+    EXPECT_TRUE(fs1.Range("2_0_4096", 0, 5, buf).IsStale());
+    EXPECT_EQ(fake.busy_violations, 0);
+    EXPECT_EQ(fake.pool_connect_calls, 2);
+    EXPECT_EQ(fake.pools.size(), 2u);  // new_poh + old_poh held by fs2 lease
+
+    // FS2 reconnects second: must reuse FS1's new_poh (no 3rd pool_connect!)
+    // and once FS2 swaps its cont lease, old_poh retires cleanly with 0 busy.
+    EXPECT_TRUE(fs2.Range("3_0_4096", 0, 5, buf).IsStale());
+    EXPECT_EQ(fake.busy_violations, 0);
+    EXPECT_EQ(fake.pool_connect_calls, 2);
+    EXPECT_EQ(fake.cont_open_calls, 4);
+    EXPECT_EQ(fake.pools.size(), 1u);
+    EXPECT_EQ(fake.conts.size(), 2u);
+
+    EXPECT_TRUE(fs1.Range("2_0_4096", 0, 5, buf).ok());
+    EXPECT_TRUE(fs2.Range("3_0_4096", 0, 5, buf).ok());
+
+    ASSERT_TRUE(fs1.Stop());
+    ASSERT_TRUE(fs2.Stop());
+  }
+
+  EXPECT_EQ(fake.busy_violations, 0);
+  EXPECT_TRUE(fake.objs.empty());
+  EXPECT_TRUE(fake.conts.empty());
+  EXPECT_TRUE(fake.pools.empty());
+  EXPECT_EQ(fake.init_refs, 0);
+  FakeDaosCluster::Current() = nullptr;
+}
+
+TEST(DaosHotReconnectTest,
+     InflightAsyncGetSurvivesSlowReconnectExceedingLinearBackoffSum) {
+  gflags::FlagSaver flag_saver;
+  FLAGS_daos_stale_reconnect_wait_ms = 5000;
+
+  FakeDaosCluster fake;
+  // 750ms reconnect is intentionally > 550ms (the 10-attempt linear Get backoff
+  // sum that previously caused AsyncGet to abort with ESTALE mid-reconnect).
+  fake.reconnect_delay_ms = 750;
+  FakeDaosCluster::Current() = &fake;
+  const DaosClientOps ops = FakeDaosCluster::MakeOps();
+  ScopedDaosClientOps guard(&ops);
+
+  {
+    DaosAccesser acc(MakeTestFsOptions(501, "pool_slow", "cont_slow"));
+    ASSERT_TRUE(acc.Init());
+
+    fake.EvictAllOpenHandles();
+
+    char out_buf[64]{};
+    const size_t want_len = fake.stored_payload.size();
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    bool done = false;
+    Status final_st = Status::Internal("pending");
+
+    auto get_ctx = std::make_shared<GetObjectAsyncContext>("10_0_4096");
+    get_ctx->offset = 0;
+    get_ctx->len = want_len;
+    get_ctx->buf = out_buf;
+    get_ctx->max_retries = 10;
+    get_ctx->cb = [&](const GetObjectAsyncContextSPtr& c) {
+      std::lock_guard<std::mutex> lk(done_mu);
+      final_st = c->status;
+      done = true;
+      done_cv.notify_one();
+    };
+
+    acc.AsyncGet("10_0_4096", get_ctx);
+    {
+      std::unique_lock<std::mutex> lk(done_mu);
+      ASSERT_TRUE(done_cv.wait_for(lk, std::chrono::seconds(5),
+                                   [&]() { return done; }));
+    }
+    EXPECT_TRUE(final_st.ok()) << final_st.ToString();
+    EXPECT_EQ(std::string(out_buf, want_len), fake.stored_payload);
+    EXPECT_EQ(fake.busy_violations, 0);
+
+    // Also verify bounded failure when reconnect stays permanently broken past
+    // daos_stale_reconnect_wait_ms.
+    FLAGS_daos_stale_reconnect_wait_ms = 120;
+    fake.reconnect_delay_ms = 0;
+    fake.fail_reconnect = true;
+    fake.EvictAllOpenHandles();
+
+    done = false;
+    auto fail_ctx = std::make_shared<GetObjectAsyncContext>("10_0_4096");
+    fail_ctx->offset = 0;
+    fail_ctx->len = 5;
+    fail_ctx->buf = out_buf;
+    fail_ctx->max_retries = 3;
+    fail_ctx->cb = [&](const GetObjectAsyncContextSPtr& c) {
+      std::lock_guard<std::mutex> lk(done_mu);
+      final_st = c->status;
+      done = true;
+      done_cv.notify_one();
+    };
+    acc.AsyncGet("10_0_4096", fail_ctx);
+    {
+      std::unique_lock<std::mutex> lk(done_mu);
+      ASSERT_TRUE(done_cv.wait_for(lk, std::chrono::seconds(3),
+                                   [&]() { return done; }));
+    }
+    EXPECT_TRUE(final_st.IsStale()) << final_st.ToString();
+
+    ASSERT_TRUE(acc.Stop());
+  }
+
+  EXPECT_EQ(fake.busy_violations, 0);
+  EXPECT_EQ(fake.init_refs, 0);
+  FakeDaosCluster::Current() = nullptr;
+}
+
+TEST(DaosHotReconnectTest,
+     ProvisionUnlabeledUuidContainersIsolatesSameFsIdAndUsesUuidOidHiSeed) {
+  const int32_t saved_eqs = FLAGS_daos_event_queues;
+  FLAGS_daos_event_queues = 1;
+  struct RestoreFlags {
+    int32_t eqs;
+    ~RestoreFlags() { FLAGS_daos_event_queues = eqs; }
+  } restore{saved_eqs};
+
+  FakeDaosCluster fake;
+  FakeDaosCluster::Current() = &fake;
+  const DaosClientOps ops = FakeDaosCluster::MakeOps();
+  ScopedDaosClientOps guard(&ops);
+
+  // Two independent MDS clusters allocate the exact same fs_id=10001 on the
+  // same DAOS pool: unlabeled UUID creation must never collide, and each
+  // container must get its own UUID-derived oid.hi seed.
+  DaosOptions mds1_opts;
+  mds1_opts.fs_id = 10001;
+  mds1_opts.fs_name = "train_fs";
+  mds1_opts.pool = "shared_pool";
+  mds1_opts.obj_shards = 4;
+  mds1_opts.dkey_buckets = 4;
+  mds1_opts.verify_container_layout = true;
+  mds1_opts.low_power_poll = true;
+
+  DaosOptions mds2_opts = mds1_opts;
+
+  bool created1 = false;
+  bool created2 = false;
+  ASSERT_TRUE(ProvisionDaosContainerForCreateFs(&mds1_opts, &created1).ok());
+  ASSERT_TRUE(ProvisionDaosContainerForCreateFs(&mds2_opts, &created2).ok());
+  EXPECT_TRUE(created1);
+  EXPECT_TRUE(created2);
+  EXPECT_TRUE(mds1_opts.container.empty());
+  EXPECT_TRUE(mds2_opts.container.empty());
+  EXPECT_EQ(mds1_opts.container_uuid.size(), 36u);
+  EXPECT_EQ(mds2_opts.container_uuid.size(), 36u);
+  EXPECT_NE(mds1_opts.container_uuid, mds2_opts.container_uuid);
+  EXPECT_EQ(fake.cont_create_calls, 2);
+
+  // Verify fixed layout attribute key "dingofs.fs.layout" and mount verification.
+  ASSERT_EQ(fake.persisted_cont_attrs[mds1_opts.container_uuid]
+                .count(kDaosFsLayoutAttrName),
+            1u);
+  EXPECT_EQ(fake.persisted_cont_attrs[mds1_opts.container_uuid]
+                [kDaosContModeAttrName],
+            kDaosContModeExclusive);
+
+  fake.generated_oid_his.clear();
+  {
+    DaosAccesser acc1(mds1_opts);
+    ASSERT_TRUE(acc1.Init());
+    const uint32_t expected_seed1 = DeriveDaosContainerOidHiSeed(mds1_opts);
+    ASSERT_FALSE(fake.generated_oid_his.empty());
+    for (uint64_t hi : fake.generated_oid_his) {
+      EXPECT_EQ(hi, expected_seed1);
+    }
+    ASSERT_TRUE(acc1.Stop());
+  }
+
+  fake.generated_oid_his.clear();
+  {
+    DaosAccesser acc2(mds2_opts);
+    ASSERT_TRUE(acc2.Init());
+    const uint32_t expected_seed2 = DeriveDaosContainerOidHiSeed(mds2_opts);
+    EXPECT_NE(expected_seed2, DeriveDaosContainerOidHiSeed(mds1_opts));
+    ASSERT_FALSE(fake.generated_oid_his.empty());
+    for (uint64_t hi : fake.generated_oid_his) {
+      EXPECT_EQ(hi, expected_seed2);
+    }
+    ASSERT_TRUE(acc2.Stop());
+  }
+
+  // O(1) exclusive container recycle destroys both containers cleanly.
+  EXPECT_TRUE(RecycleDaosFsData(mds1_opts).ok());
+  EXPECT_TRUE(RecycleDaosFsData(mds2_opts).ok());
+  EXPECT_EQ(fake.cont_destroy_calls, 2);
+  EXPECT_TRUE(fake.persisted_cont_attrs.empty());
+  EXPECT_EQ(fake.busy_violations, 0);
+  EXPECT_EQ(fake.init_refs, 0);
+  FakeDaosCluster::Current() = nullptr;
+}
+#endif  // DINGOFS_WITH_LIBDAOS
 
 }  // namespace unit_test
 }  // namespace blockaccess
