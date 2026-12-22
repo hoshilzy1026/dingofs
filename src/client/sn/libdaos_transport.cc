@@ -93,7 +93,9 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
     daos_iod_t iod{};
     d_sg_list_t sgl{};
     d_iov_t iov{};
+    daos_handle_t oh{DAOS_HDL_INVAL};
     OpKind kind{OpKind::kGet};
+    uint8_t retries{0};
     uint32_t req_len{0};
     DaosDoneFn cb{nullptr};
     void* ctx{nullptr};
@@ -245,6 +247,8 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
     slot->sgl.sg_nr_out = 0;
     slot->sgl.sg_iovs = &slot->iov;
 
+    slot->oh = oh;
+    slot->retries = 0;
     inflight_.fetch_add(1, std::memory_order_release);
     rc = daos_obj_update(oh, DAOS_TX_NONE, 0, &slot->dkey, 1, &slot->iod,
                          &slot->sgl, &slot->ev);
@@ -278,6 +282,8 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
     slot->sgl.sg_nr_out = 0;
     slot->sgl.sg_iovs = &slot->iov;
 
+    slot->oh = oh;
+    slot->retries = 0;
     inflight_.fetch_add(1, std::memory_order_release);
     rc = daos_obj_fetch(oh, DAOS_TX_NONE, 0, &slot->dkey, 1, &slot->iod,
                         &slot->sgl, nullptr, &slot->ev);
@@ -306,9 +312,15 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
       ReleaseSlot(slot);
       return rc;
     }
+    slot->oh = oh;
+    slot->retries = 0;
     inflight_.fetch_add(1, std::memory_order_release);
-    rc = daos_obj_punch_akeys(oh, DAOS_TX_NONE, 0, &slot->dkey, 1, &slot->akey,
-                              &slot->ev);
+    const bool is_indep_dkey = (slot->dkey_val >> 63) != 0;
+    rc = is_indep_dkey
+             ? daos_obj_punch_dkeys(oh, DAOS_TX_NONE, 0, 1, &slot->dkey,
+                                    &slot->ev)
+             : daos_obj_punch_akeys(oh, DAOS_TX_NONE, 0, &slot->dkey, 1,
+                                    &slot->akey, &slot->ev);
     if (rc != 0) {
       inflight_.fetch_sub(1, std::memory_order_release);
       daos_event_fini(&slot->ev);
@@ -413,6 +425,44 @@ class LibdaosTransport::DaosEqPoller final : public blockcache::Poller {
   void CompleteEvent(daos_event_t* ev, bool canceled) {
     auto* slot = reinterpret_cast<OpSlot*>(ev);
     int rc = canceled ? -ECANCELED : ev->ev_error;
+    static constexpr uint8_t kMaxTransientRetries = 3;
+    auto is_transient_daos_err = [](int err) -> bool {
+      return err == -DER_TIMEDOUT || err == -DER_UNREACH ||
+             err == -DER_EXCLUDED || err == -DER_AGAIN || err == -DER_BUSY ||
+             err == -DER_CSUM;
+    };
+    if (!canceled && is_transient_daos_err(rc) &&
+        slot->retries < kMaxTransientRetries &&
+        !daos_handle_is_inval(slot->oh)) {
+      daos_event_fini(&slot->ev);
+      std::memset(&slot->ev, 0, sizeof(slot->ev));
+      if (daos_event_init(&slot->ev, eq_, nullptr) == 0) {
+        ++slot->retries;
+        int rrc = -DER_INVAL;
+        if (slot->kind == OpKind::kPut) {
+          slot->iod.iod_size = 1;
+          rrc = daos_obj_update(slot->oh, DAOS_TX_NONE, 0, &slot->dkey, 1,
+                                &slot->iod, &slot->sgl, &slot->ev);
+        } else if (slot->kind == OpKind::kGet) {
+          slot->iod.iod_size = 1;
+          slot->sgl.sg_nr_out = 0;
+          rrc = daos_obj_fetch(slot->oh, DAOS_TX_NONE, 0, &slot->dkey, 1,
+                               &slot->iod, &slot->sgl, nullptr, &slot->ev);
+        } else if (slot->kind == OpKind::kPunch) {
+          const bool is_indep_dkey = (slot->dkey_val >> 63) != 0;
+          rrc = is_indep_dkey
+                    ? daos_obj_punch_dkeys(slot->oh, DAOS_TX_NONE, 0, 1,
+                                           &slot->dkey, &slot->ev)
+                    : daos_obj_punch_akeys(slot->oh, DAOS_TX_NONE, 0,
+                                           &slot->dkey, 1, &slot->akey,
+                                           &slot->ev);
+        }
+        if (rrc == 0) {
+          return;
+        }
+        rc = rrc;
+      }
+    }
     const daos_size_t actual_sz = slot->iod.iod_size;
     const OpKind kind = slot->kind;
     const uint32_t req_len = slot->req_len;

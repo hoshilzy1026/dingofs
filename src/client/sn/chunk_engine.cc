@@ -239,6 +239,10 @@ struct ChunkEngine::Impl {
 
     std::unordered_map<Ino, InodeState> inodes;
     std::unordered_map<ChunkKey, ChunkState, ChunkKeyHash> chunks;
+    std::unordered_map<Ino, std::vector<ChunkIdx>> ino_chunks;
+    std::deque<blockaccess::DaosKeyRoute> pending_punches;
+    blockcache::Timer punch_retry_timer;
+    bool punch_timer_armed{false};
     struct AppendSlot {
       bool active{false};
       std::deque<std::function<void()>> queue;
@@ -501,7 +505,31 @@ struct ChunkEngine::Impl {
     cs.ino = ino;
     cs.idx = idx;
     cs.pub = pubs.GetOrCreate(ino, 0, 0);
+    ss.ino_chunks[key.ino].push_back(key.idx);
     return ss.chunks.emplace(key, std::move(cs)).first->second;
+  }
+
+  void DrainPendingPunches(unsigned shard_id) {
+    if (stopping.load(std::memory_order_acquire) ||
+        runtime->Transport() == nullptr || shard_id >= shards.size() ||
+        !shards[shard_id]) {
+      return;
+    }
+    ShardState& ss = *shards[shard_id];
+    ss.punch_timer_armed = false;
+    while (!ss.pending_punches.empty()) {
+      const auto& route = ss.pending_punches.front();
+      const int rc =
+          runtime->Transport()->SubmitPunch(shard_id, route, nullptr, nullptr);
+      if (rc == -EAGAIN) {
+        if (!ss.punch_timer_armed) {
+          ss.punch_timer_armed = true;
+          ss.punch_retry_timer.ArmAfterNs(5'000'000ULL);
+        }
+        return;
+      }
+      ss.pending_punches.pop_front();
+    }
   }
 
   void SubmitPunchBlocks(unsigned shard_id, SliceId sid, uint32_t size,
@@ -509,14 +537,30 @@ struct ChunkEngine::Impl {
     if (sid == 0 || size == 0 || runtime->Transport() == nullptr) {
       return;
     }
+    ShardState* ss =
+        (shard_id < shards.size() && shards[shard_id]) ? shards[shard_id].get()
+                                                       : nullptr;
+    if (ss != nullptr && !ss->pending_punches.empty()) {
+      DrainPendingPunches(shard_id);
+    }
     const uint32_t nblocks =
         (size + cfg.block_size - 1U) / cfg.block_size;
+    static constexpr size_t kMaxPendingPunches = 65536;
     auto punch_idx = [&](uint32_t b) {
       const uint32_t blen =
           std::min(cfg.block_size, size - b * cfg.block_size);
       const auto route =
           blockaccess::RouteDaosBlock(sid, b, blen, cfg.daos_opts);
-      runtime->Transport()->SubmitPunch(shard_id, route, nullptr, nullptr);
+      const int rc =
+          runtime->Transport()->SubmitPunch(shard_id, route, nullptr, nullptr);
+      if (rc == -EAGAIN && ss != nullptr &&
+          ss->pending_punches.size() < kMaxPendingPunches) {
+        ss->pending_punches.push_back(route);
+        if (!ss->punch_timer_armed) {
+          ss->punch_timer_armed = true;
+          ss->punch_retry_timer.ArmAfterNs(5'000'000ULL);
+        }
+      }
     };
     if (idxs_or_all != nullptr) {
       for (uint32_t b : *idxs_or_all) {
@@ -2097,6 +2141,7 @@ void ChunkEngine::Impl::ExecuteReadOnShard(unsigned shard_id, Ino ino,
     cs_new.ino = ino;
     cs_new.idx = idx;
     cs_new.pub = std::move(pub);
+    ss.ino_chunks[ino].push_back(idx);
     cit = ss.chunks.emplace(ChunkKey{ino, idx}, std::move(cs_new)).first;
   }
 
@@ -2752,7 +2797,9 @@ void ChunkEngine::Impl::ExecuteTruncateOnShard(unsigned ino_shard, Ino ino,
 
       sw->cnt.store(matching.size(), std::memory_order_release);
       for (const ChunkKey& ck : matching) {
-        ChunkState& chunk = sh.chunks[ck];
+        auto [cit_new, inserted] = sh.chunks.try_emplace(ck);
+        if (inserted) sh.ino_chunks[ck.ino].push_back(ck.idx);
+        ChunkState& chunk = cit_new->second;
         const uint64_t c_base = ck.idx * cfg.chunk_size;
         chunk.fenced = true;
         chunk.fence_epoch = fctx->fence_epoch;
@@ -2980,7 +3027,9 @@ void ChunkEngine::Impl::ExecuteFallocateOnShard(unsigned ino_shard, Ino ino,
 
       sw->cnt.store(matching.size(), std::memory_order_release);
       for (const ChunkKey& ck : matching) {
-        ChunkState& chunk = sh.chunks[ck];
+        auto [cit_new, inserted] = sh.chunks.try_emplace(ck);
+        if (inserted) sh.ino_chunks[ck.ino].push_back(ck.idx);
+        ChunkState& chunk = cit_new->second;
         const uint64_t c_base = ck.idx * cfg.chunk_size;
         chunk.fenced = true;
         chunk.fence_epoch = fctx->fence_epoch;
@@ -3187,7 +3236,9 @@ void ChunkEngine::Impl::ExecuteCollapseOnShard(unsigned ino_shard, Ino ino,
 
       auto shard_cnt = std::make_shared<std::atomic<size_t>>(matching.size());
       for (const ChunkKey& ck : matching) {
-        ChunkState& chunk = sh.chunks[ck];
+        auto [cit_new, inserted] = sh.chunks.try_emplace(ck);
+        if (inserted) sh.ino_chunks[ck.ino].push_back(ck.idx);
+        ChunkState& chunk = cit_new->second;
         chunk.fenced = true;
         chunk.fence_epoch = cctx->fence_epoch;
         for (auto& ps : chunk.commit_q) {
@@ -3231,6 +3282,8 @@ int ChunkEngine::Init() {
     ss->InitPools(256);
     ss->batch_flush_timer.SetCallback(
         [this, s]() { impl_->OnBatchFlushTimer(s); });
+    ss->punch_retry_timer.SetCallback(
+        [this, s]() { impl_->DrainPendingPunches(s); });
     impl_->shards[s] = std::move(ss);
     return blockcache::MakeReadyFuture<>();
   });
@@ -3264,6 +3317,9 @@ void ChunkEngine::Stop() {
       if (s < impl_->shards.size() && impl_->shards[s]) {
         impl_->shards[s]->batch_flush_timer.Cancel();
         impl_->shards[s]->batch_timer_armed = false;
+        impl_->shards[s]->punch_retry_timer.Cancel();
+        impl_->shards[s]->punch_timer_armed = false;
+        impl_->shards[s]->pending_punches.clear();
         impl_->shards[s].reset();
       }
       return blockcache::MakeReadyFuture<>();
@@ -3856,12 +3912,12 @@ void ChunkEngine::InvalidateLocalCachesForTest(Ino ino) {
   blockcache::RunOnAllAndWait([this, ino](unsigned s) -> blockcache::Future<> {
     auto& sh = *impl_->shards[s];
     sh.inodes.erase(ino);
-    for (auto it = sh.chunks.begin(); it != sh.chunks.end();) {
-      if (it->first.ino == ino) {
-        it = sh.chunks.erase(it);
-      } else {
-        ++it;
+    auto ic_it = sh.ino_chunks.find(ino);
+    if (ic_it != sh.ino_chunks.end()) {
+      for (ChunkIdx cidx : ic_it->second) {
+        sh.chunks.erase(ChunkKey{ino, cidx});
       }
+      sh.ino_chunks.erase(ic_it);
     }
     return blockcache::MakeReadyFuture<>();
   });
